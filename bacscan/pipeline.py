@@ -154,6 +154,13 @@ async def run_discover(cfg: ScanConfig) -> str:
     for ident in idents.values():
         await ident.ensure_ready()
 
+    # stash each role's live token so harvest can decode JWT identity claims
+    # (a login_flow/oauth provider only has a token AFTER ensure_ready()).
+    for role in cfg.roles:
+        tok = _current_token(idents[role.name])
+        if tok:
+            store.set_meta(f"token:{role.name}", tok)
+
     probe = idents.get(next(iter(idents)))
     # prefer a low/anon identity to fetch public spec; fall back to any
     probe = idents.get("anon") or probe
@@ -212,6 +219,16 @@ async def run_discover(cfg: ScanConfig) -> str:
         await asyncio.gather(*(i.aclose() for i in idents.values()))
     store.set_meta("discover_done", "1")
     return str(store.path)
+
+
+def _current_token(ident: Identity) -> Optional[str]:
+    """The live bearer token a ready identity carries (static or logged-in)."""
+    p = ident.provider
+    for attr in ("token", "_token"):
+        t = getattr(p, attr, None)
+        if t:
+            return t
+    return None
 
 
 def _auth_material(ident: Identity) -> tuple[dict[str, str], list[dict[str, Any]]]:

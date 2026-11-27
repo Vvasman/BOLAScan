@@ -31,15 +31,23 @@ SELF_ENDPOINT = re.compile(r"/(me|profile|whoami|account|self|current)", re.I)
 
 
 def _is_identity(json_path: str, url: str) -> bool:
+    # A value inside a list/array is one of many the caller can SEE (e.g. an admin
+    # /api/Users listing), not identity the caller OWNS — exclude array contexts so
+    # a list endpoint doesn't make the caller "own" everyone's ids.
+    if "[" in json_path:
+        return False
     leaf = json_path.split(".")[-1]
     return bool(IDENTITY_FIELD.search(leaf) or SELF_ENDPOINT.search(urlparse(url).path))
 
 
-def _claims_values(cfg: ScanConfig, graph: ValueGraph) -> None:
+def _claims_values(cfg: ScanConfig, graph: ValueGraph, store: Store) -> None:
     for role in cfg.authed_roles():
-        provider = build_provider(role, cfg.target)
-        token = getattr(provider, "token", None)
-        claims = jwt_tools.decode_claims(token) if token else getattr(provider, "claims", None)
+        # prefer the live token captured during discover; fall back to a static one
+        token = store.get_meta(f"token:{role.name}")
+        if not token:
+            provider = build_provider(role, cfg.target)
+            token = getattr(provider, "token", None)
+        claims = jwt_tools.decode_claims(token) if token else None
         if not claims:
             continue
         for value, key in jwt_tools.identity_values(claims):
@@ -50,7 +58,7 @@ def _claims_values(cfg: ScanConfig, graph: ValueGraph) -> None:
 def run_harvest(cfg: ScanConfig) -> int:
     store = Store.latest()
     graph = ValueGraph()
-    _claims_values(cfg, graph)
+    _claims_values(cfg, graph, store)
 
     rows = store.db.execute(
         "SELECT role, method, url, resp_body, status FROM requests "

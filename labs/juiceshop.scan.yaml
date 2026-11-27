@@ -1,0 +1,35 @@
+target: http://localhost:3001
+scope:
+  origins: [http://localhost:3001]
+  deny: ["*/logout*", "*reset-password*", "*/user/change-password*", "DELETE */api/Users/*"]
+rate: { rps: 25, concurrency: 8 }
+roles:
+  - name: admin
+    level: 100
+    auth: { type: login_flow, kind: json, url: /rest/user/login,
+            payload: { email: admin@juice-sh.op, password: admin123 },
+            token_json_path: authentication.token }
+  - name: alice
+    level: 10
+    auth: { type: login_flow, kind: json, url: /rest/user/login,
+            payload: { email: alice-bola@test.local, password: "Password1!" },
+            token_json_path: authentication.token }
+  - name: bob
+    level: 10
+    auth: { type: login_flow, kind: json, url: /rest/user/login,
+            payload: { email: bob-bola@test.local, password: "Password2!" },
+            token_json_path: authentication.token }
+  - name: anon
+    level: 0
+discovery:
+  use_browser: false
+  seed_paths:
+    - /rest/basket/1
+    - /api/Users
+    - /api/Users/1
+    - /api/Products
+    - /api/Products/1
+    - /api/Feedbacks
+    - /api/Feedbacks/1
+    - /api/BasketItems/1
+    - /rest/products/1/reviews

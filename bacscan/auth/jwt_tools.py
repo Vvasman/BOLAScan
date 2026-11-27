@@ -57,19 +57,53 @@ ROLE_KEYS = ("role", "roles", "scope", "scopes", "authorities", "groups", "isAdm
 TENANT_KEYS = ("tenant", "tenant_id", "tenantId", "org", "org_id", "account", "aud")
 
 
+# real-world JWTs often nest the identity under a wrapper (Juice Shop uses `data`)
+NEST_KEYS = ("data", "user", "payload", "identity", "principal", "account", "claims")
+
+
+def _flatten_claims(claims: dict[str, Any]) -> dict[str, Any]:
+    """Merge nested identity wrappers up to the top level (nested wins for id keys)."""
+    merged = dict(claims)
+    for nk in NEST_KEYS:
+        inner = claims.get(nk)
+        if isinstance(inner, dict):
+            for k, v in inner.items():
+                merged.setdefault(k, v)
+    return merged
+
+
 def principal_from_claims(claims: dict[str, Any]) -> Optional[str]:
+    flat = _flatten_claims(claims)
     for k in PRINCIPAL_KEYS:
-        if k in claims and claims[k] not in (None, ""):
-            return f"{k}:{claims[k]}"
+        if k in flat and flat[k] not in (None, ""):
+            return f"{k}:{flat[k]}"
     return None
 
 
+TIMESTAMP_KEYS = {"iat", "exp", "nbf", "auth_time", "updated_at", "created_at",
+                  "createdAt", "updatedAt", "deletedAt", "lastLoginIp"}
+
+
 def identity_values(claims: dict[str, Any]) -> list[tuple[str, str]]:
-    """(value, key) pairs worth harvesting into the ValueGraph."""
-    out = []
-    for k in PRINCIPAL_KEYS + TENANT_KEYS:
-        if k in claims and isinstance(claims[k], (str, int)):
-            out.append((str(claims[k]), k))
+    """(value, key) pairs worth harvesting into the ValueGraph.
+
+    Includes the named principal/tenant keys plus any other scalar claim that
+    looks like an identifier (int/uuid/objectid) and isn't a timestamp — so
+    app-specific owned ids (e.g. Juice Shop's `bid` basket id) are harvested too.
+    """
+    from ..model.templating import classify
+    flat = _flatten_claims(claims)
+    out: list[tuple[str, str]] = []
+    seen = set()
+    for k, v in flat.items():
+        if k in TIMESTAMP_KEYS or not isinstance(v, (str, int)):
+            continue
+        is_named = k in (PRINCIPAL_KEYS + TENANT_KEYS)
+        if is_named or classify(str(v)) in ("int", "uuid", "objectid"):
+            key = (str(v), k)
+            if key not in seen:
+                seen.add(key)
+                out.append(key)
     return out
 
 
