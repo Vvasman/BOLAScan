@@ -23,8 +23,8 @@ def _role_color(level: int) -> str:
     return "#8b8f98"
 
 
-def build_graph(min_score: float = 0.3) -> dict:
-    store = Store.latest()
+def build_graph(min_score: float = 0.3, target: str = None) -> dict:
+    store = Store.latest(target=target)
     target = store.get_meta("target") or ""
     roles = {r["name"]: r for r in store.roles()}
     rows = store.db.execute(
@@ -156,6 +156,6 @@ cy.on('tap', e => { if(e.target===cy){ cy.elements().removeClass('faded hi');
 </body></html>"""
 
 
-def render_graph_html(min_score: float = 0.3) -> str:
-    data = build_graph(min_score)
+def render_graph_html(min_score: float = 0.3, target: str = None) -> str:
+    data = build_graph(min_score, target)
     return HTML.replace("__DATA__", json.dumps(data))

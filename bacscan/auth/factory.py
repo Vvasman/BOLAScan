@@ -43,4 +43,5 @@ def build_identity(role: Role, target: str, timeout: float = 15.0) -> Identity:
         name=role.name, level=role.level, tenant=role.tenant, provider=provider,
         timeout=timeout, whoami=role.whoami,
         whoami_marker_json_path=role.whoami_marker_json_path,
+        target=target,
     )

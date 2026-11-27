@@ -57,11 +57,14 @@ async def _send_and_record(store: Store, scope: Scope, limiter: RateLimiter,
 
 def _register_endpoint(store: Store, method: str, url: str, body: Any,
                        role: str, source: str, resp_body: str = "") -> int:
+    """Register an observed request. `body` is the REQUEST body; `resp_body` is
+    stored separately (it must never be replayed as a request body)."""
     ep = Endpoint.from_concrete(method, url, body, source)
     r = ep.to_row()
+    req_s = json.dumps(body) if isinstance(body, (dict, list)) else (body or "")
     return store.upsert_endpoint(r["method"], r["template"], r["params"],
                                  [role] if role else [], r["sample_url"],
-                                 resp_body or (json.dumps(body) if body else ""), source)
+                                 req_s, source, sample_response=resp_body or "")
 
 
 def _register_endpoint_obj(store: Store, ep: "Endpoint", role: str) -> int:
@@ -72,13 +75,34 @@ def _register_endpoint_obj(store: Store, ep: "Endpoint", role: str) -> int:
                                  body_s, ep.source)
 
 
-async def _gather_surface(cfg: ScanConfig, probe_ident: Identity) -> list[dict[str, Any]]:
+def _guarded_fetch(scope: Scope, limiter: RateLimiter, ident: Identity):
+    """A scope-gated, rate-limited sender for discovery. Every discovery fetch goes
+    through here — never a raw client — so deny rules, the origin allowlist and
+    the rate limit apply to spec/JS/GraphQL probes exactly as to attack traffic."""
+    async def fetch(method: str, url: str, json_body: Any = None):
+        ok, _ = scope.allowed(method, url)
+        if not ok:
+            return None
+        req = Request(method, url)
+        if json_body is not None:
+            req.json = json_body
+        try:
+            async with limiter:
+                return await ident.send(req)
+        except Exception:
+            return None
+    return fetch
+
+
+async def _gather_surface(cfg: ScanConfig, probe_ident: Identity, scope: Scope,
+                          limiter: RateLimiter) -> list[dict[str, Any]]:
     """Collect concrete requests + endpoint templates from static sources."""
     surface: list[dict[str, Any]] = []
     base = cfg.target
+    fetch = _guarded_fetch(scope, limiter, probe_ident)
 
     # OpenAPI
-    spec = await openapi.fetch_spec(probe_ident.client, base, cfg.discovery.openapi_paths)
+    spec = await openapi.fetch_spec(fetch, base, cfg.discovery.openapi_paths)
     if spec:
         for ep in openapi.parse_spec(spec):
             url = urljoin(base + "/", ep["raw_path"].lstrip("/"))
@@ -113,17 +137,18 @@ async def _gather_surface(cfg: ScanConfig, probe_ident: Identity) -> list[dict[s
         except Exception:
             pass
 
-    # static JS: fetch root, pull script srcs, extract endpoints
+    # static JS: fetch root, pull IN-SCOPE script srcs, extract endpoints
     try:
-        r = await probe_ident.client.get(base, timeout=10)
-        scripts = static_js.extract_script_srcs(r.text, base)
+        r = await fetch("GET", base)
+        if r is None:
+            raise RuntimeError("root not fetchable")
+        scripts = sorted(u for u in static_js.extract_script_srcs(r.text, base)
+                         if scope.in_origin(u))
         eps = static_js.extract_endpoints(r.text)
-        for s in list(scripts)[:20]:
-            try:
-                js = await probe_ident.client.get(s, timeout=10)
+        for s in scripts[:20]:
+            js = await fetch("GET", s)
+            if js is not None:
                 eps |= static_js.extract_endpoints(js.text)
-            except Exception:
-                pass
         for ep in eps:
             url = urljoin(base + "/", ep.lstrip("/"))
             has_var = "{" in url or ":" in url.split("//", 1)[-1]
@@ -137,13 +162,13 @@ async def _gather_surface(cfg: ScanConfig, probe_ident: Identity) -> list[dict[s
     # GraphQL introspection — register id-bearing operations as endpoints with an
     # explicit body id-slot so they appear in the surface and can be substituted.
     try:
-        ops = await graphql.discover_graphql(probe_ident.client, base,
-                                             cfg.discovery.graphql_paths)
+        ops = await graphql.discover_graphql(fetch, base, cfg.discovery.graphql_paths)
         for op in ops:
             ep = Endpoint(method="POST", skeleton_url=op["url"],
                           slots=[Slot(loc="body", name=op["id_arg"],
                                       type=None, json_path="$.variables.v", id_like=True)],
-                          sample_body=op["body"], source="graphql")
+                          sample_body=op["body"], source="graphql",
+                          operation=op["op"])
             surface.append({"method": "POST", "url": op["url"], "concrete": None,
                             "body": op["body"], "source": "graphql",
                             "template_only": True, "endpoint": ep})
@@ -159,8 +184,7 @@ async def _gather_surface(cfg: ScanConfig, probe_ident: Identity) -> list[dict[s
 
 
 async def run_discover(cfg: ScanConfig) -> str:
-    store = Store.new_run()
-    store.set_meta("target", cfg.target)
+    store = Store.new_run(target=cfg.target)
     scope = Scope(cfg)
     limiter = RateLimiter(cfg.rate.rps, cfg.rate.concurrency)
     idents = {r.name: build_identity(r, cfg.target, cfg.rate.timeout) for r in cfg.roles}
@@ -172,17 +196,20 @@ async def run_discover(cfg: ScanConfig) -> str:
 
     # stash each role's live token so harvest can decode JWT identity claims
     # (a login_flow/oauth provider only has a token AFTER ensure_ready()).
+    from .engine.session import current_token
     for role in cfg.roles:
-        tok = _current_token(idents[role.name])
+        tok = current_token(idents[role.name])
         if tok:
             store.set_meta(f"token:{role.name}", tok)
 
-    probe = idents.get(next(iter(idents)))
-    # prefer a low/anon identity to fetch public spec; fall back to any
-    probe = idents.get("anon") or probe
+    # prefer the anonymous identity to fetch public spec/JS; else the lowest level
+    if cfg.anon_role:
+        probe = idents[cfg.anon_role.name]
+    else:
+        probe = idents[min(cfg.roles, key=lambda r: r.level).name]
 
     try:
-        surface = await _gather_surface(cfg, probe)
+        surface = await _gather_surface(cfg, probe, scope, limiter)
 
         # browser crawl per authed role (captures runtime XHR + bodies)
         if cfg.discovery.use_browser:
@@ -190,14 +217,22 @@ async def run_discover(cfg: ScanConfig) -> str:
             for role in cfg.roles:
                 ident = idents[role.name]
                 headers, cookies = _auth_material(ident)
+                # the crawler never fires writes (even with --allow-mutations):
+                # state changes only ever go through the canary engine.
                 captured = await browser_crawler.crawl(
-                    cfg.target, headers, cookies, scope.in_origin,
-                    cfg.discovery.seed_paths, max_pages=cfg.discovery.crawl_depth * 8)
+                    cfg.target, headers, cookies, scope.in_origin, scope.allowed,
+                    cfg.discovery.seed_paths, max_pages=cfg.discovery.crawl_depth * 8,
+                    allow_writes=False)
                 for c in captured:
                     ok, _ = scope.allowed(c["method"], c["url"])
                     if not ok:
                         continue
                     body = _parse_body(c.get("body"), c.get("content_type", ""))
+                    if c.get("blocked"):
+                        # observed-but-not-sent write: learn the endpoint + body shape
+                        _register_endpoint(store, c["method"], c["url"], body,
+                                           role.name, "crawl-blocked")
+                        continue
                     store.log_request(role.name, c["method"], c["url"], {},
                                       c.get("body"), c["status"], {},
                                       c.get("resp_body", ""), c.get("content_type", ""),
@@ -237,14 +272,6 @@ async def run_discover(cfg: ScanConfig) -> str:
     return str(store.path)
 
 
-def _current_token(ident: Identity) -> Optional[str]:
-    """The live bearer token a ready identity carries (static or logged-in)."""
-    p = ident.provider
-    for attr in ("token", "_token"):
-        t = getattr(p, attr, None)
-        if t:
-            return t
-    return None
 
 
 def _auth_material(ident: Identity) -> tuple[dict[str, str], list[dict[str, Any]]]:

@@ -17,8 +17,10 @@ Design:
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 from dataclasses import dataclass, field
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -28,6 +30,24 @@ AUTH_HEADERS = {
     "x-auth-token", "x-access-token", "x-xsrf-token", "x-csrf-token",
     "x-csrftoken", "authentication", "proxy-authorization",
 }
+
+
+def cookie_domain(target: Optional[str]) -> str:
+    """Cookie domain that scopes a configured cookie to the target host only.
+
+    A cookie set with no domain is sent by httpx to EVERY host (CDNs, analytics),
+    which leaks the session. Python's cookiejar treats a dotless host such as
+    `localhost` as `localhost.local`, so that form is used for dotless names.
+    """
+    host = (urlparse(target).hostname or "") if target else ""
+    if not host:
+        return ""
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    return host if "." in host else host + ".local"
 
 
 @dataclass
@@ -105,8 +125,10 @@ class Identity:
     def __init__(self, name: str, level: int, tenant: Optional[str],
                  provider: AuthProvider, timeout: float = 15.0,
                  whoami: Optional[str] = None,
-                 whoami_marker_json_path: Optional[str] = None):
+                 whoami_marker_json_path: Optional[str] = None,
+                 target: Optional[str] = None):
         self.name = name
+        self.target = target
         self.level = level
         self.tenant = tenant
         self.provider = provider
@@ -130,8 +152,9 @@ class Identity:
             if self._ready:
                 return
             await self.provider.ensure(self.client)
+            dom = cookie_domain(self.target)
             for k, v in self.provider.apply_cookies().items():
-                self.client.cookies.set(k, v)
+                self.client.cookies.set(k, v, domain=dom)
             self._ready = True
 
     def prepare(self, req: Request) -> Request:

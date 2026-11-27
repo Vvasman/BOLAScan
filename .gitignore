@@ -5,3 +5,5 @@ runs/
 findings/
 *.db
 .pytest_cache/
+
+bacscan.egg-info/

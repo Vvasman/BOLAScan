@@ -11,11 +11,15 @@ gate it behind --allow-mutations / the canary engine.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 
 from ..model.endpoint import Endpoint, Slot
 
+import re as _re
+_SELF_PATH = _re.compile(r"/(me|self|profile|account|whoami|current)(/|$)", _re.I)
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 ID_HEADERS = ["X-Account-Id", "X-User-Id", "X-User-ID", "X-Customer-Id",
               "X-Tenant-Id", "X-Org-Id", "X-Owner-Id", "X-Account"]
@@ -23,6 +27,27 @@ PRIV_FIELDS = {"role": "admin", "isAdmin": True, "admin": True, "is_admin": True
                "permissions": ["admin"], "scope": "admin", "privilege": "admin"}
 # when a slot is untyped/stringy, prefer identifier-shaped values over ints/emails
 TYPE_PREF = {"uuid": 0, "objectid": 1, "hash": 2, "slug": 3, "int": 4, "email": 5}
+
+
+# POST endpoints whose LAST path segment says "read" (search/query/...). Only these
+# (plus GraphQL query operations and user-declared `scope.read_only_posts`) are
+# replayed in read-only mode; any other POST is a write and goes to the canary.
+READ_POST_SEG = re.compile(r"^(_?search|query|filter|lookup|find)$", re.I)
+
+
+def is_read_like(ep: Endpoint, read_only_posts: list[str] = ()) -> bool:
+    """A POST that only reads (GraphQL query, /search, user-declared)."""
+    if ep.method.upper() != "POST":
+        return False
+    if ep.operation:
+        q = (ep.sample_body or {}).get("query", "") if isinstance(ep.sample_body, dict) else ""
+        return not q.lstrip().lower().startswith("mutation")
+    segs = [x for x in urlparse(ep.skeleton_url).path.split("/") if x]
+    if segs and READ_POST_SEG.match(segs[-1]):
+        return True
+    import fnmatch
+    sig = ep.signature().lower()
+    return any(fnmatch.fnmatch(sig, pat.lower()) for pat in read_only_posts)
 
 
 @dataclass
@@ -37,10 +62,66 @@ class Variant:
     note: str = ""
     injected: list[str] = field(default_factory=list)   # victim markers we injected
     cwe: str = "CWE-639"
+    read_like: bool = False      # a POST that only reads (search/GraphQL query)
+    # rebuild(replacements) -> (url, body, headers): the SAME request with injected
+    # values swapped structurally (slot by slot). Used for the bogus-id control so
+    # a victim id "2" never corrupts the host "127.0.0.1" by string replacement.
+    rebuild: Optional[Callable[[dict[str, str]], tuple[str, Any, dict]]] = None
 
     @property
     def mutating(self) -> bool:
-        return self.method.upper() not in SAFE_METHODS
+        return self.method.upper() not in SAFE_METHODS and not self.read_like
+
+
+def _rebuilder(ep: Endpoint, pv=None, qv=None, bv=None, hv=None,
+               pollution: Optional[tuple[str, str]] = None):
+    """Closure that refills `ep` with the same slot values, except injected values
+    mapped through `repl` — a structural (not string-replace) rebuild."""
+    pv, qv, bv, hv = dict(pv or {}), dict(qv or {}), dict(bv or {}), dict(hv or {})
+
+    def rebuild(repl: dict[str, str]):
+        sub = lambda d: {k: repl.get(str(v), v) for k, v in d.items()}
+        m, u, b, h = ep.fill(path_values=sub(pv), query_values=sub(qv),
+                             body_values=sub(bv) or None)
+        h = {**h, **sub(hv)}
+        if pollution:
+            name, val = pollution
+            u = u + ("&" if "?" in u else "?") + f"{name}={repl.get(str(val), val)}"
+        return u, b, h
+    return rebuild
+
+
+def _norm(tok: str) -> str:
+    tok = tok.lower().strip("{}")
+    tok = re.sub(r"(_?(id|uuid|guid|key|no|num))$", "", tok)
+    return tok[:-1] if tok.endswith("s") and len(tok) > 3 else tok
+
+
+def slot_context(ep: Endpoint, slot: Slot) -> set[str]:
+    """Resource words a slot refers to: the path segment before it and its name
+    (/api/orders/{oid} -> {'order', 'oid'->'o'}; json 'order_id' -> {'order'})."""
+    ctx: set[str] = set()
+    if slot.loc == "path":
+        parts = urlparse(ep.skeleton_url).path.split("/")
+        idx = None
+        m = re.fullmatch(r"seg(\d+)", slot.name or "")
+        if m:
+            idx = int(m.group(1))           # concrete-URL slot: name encodes position
+        else:
+            for i, seg in enumerate(parts):
+                if seg.strip("{}") == slot.name:
+                    idx = i
+                    break
+        if idx is not None and 0 < idx < len(parts):
+            prev = parts[idx - 1]
+            if prev and not prev.startswith("{"):
+                ctx.add(_norm(prev))
+    name = slot.name or ""
+    if name and not name.startswith("seg"):
+        n = _norm(name)
+        if n and n not in ("", "id"):
+            ctx.add(n)
+    return {c for c in ctx if c}
 
 
 def _compatible(slot_type: Optional[str], value_type: str) -> bool:
@@ -69,43 +150,56 @@ def build_variants(ep: Endpoint, attacker: dict, victim: dict,
                    victim_vals: dict[str, list[str]],   # vtype -> [values]
                    attacker_principal: Optional[str],
                    attacker_is_jwt: bool,
-                   jwt_tamper_fn: Optional[Callable] = None,
-                   base_denied: bool = True) -> list[Variant]:
-    """victim_vals: victim's owned identifier values grouped by type."""
+                   jwt_tamper_fns: Optional[list[tuple[str, Callable]]] = None,
+                   base_denied: bool = True,
+                   value_ctx: Optional[dict[str, set[str]]] = None,
+                   read_like: bool = False) -> list[Variant]:
+    """victim_vals: victim's owned identifier values grouped by type.
+    value_ctx: value -> resource words it was seen under (ranks the right id
+    for a slot: an /orders/{id} slot gets the victim's order id, not user id)."""
     variants: list[Variant] = []
     boundary = _boundary(attacker, victim)
     id_slots = ep.id_slots()
     path_q_slots = [s for s in id_slots if s.loc in ("path", "query")]
+    value_ctx = value_ctx or {}
+    # a self endpoint (/me, /profile) returns the CALLER's own object; swapping
+    # identity or injecting an id header there is meaningless (you already own it).
+    # Only mass-assignment (writing privilege fields to your own record) applies.
+    is_self = bool(_SELF_PATH.search(urlparse(ep.skeleton_url).path))
 
     def victim_value_for(slot: Slot) -> list[str]:
-        # order by type-preference so a uuid/slug slot isn't filled with an int
-        cands: list[tuple[int, int, str]] = []
+        # rank: resource-context match, exact type, type preference, harvest order
+        want = slot_context(ep, slot)
+        cands: list[tuple[int, int, int, int, str]] = []
         for vtype, vals in victim_vals.items():
             if not _compatible(slot.type, vtype):
                 continue
             exact = 0 if vtype == slot.type else 1
-            for v in vals:
-                cands.append((exact, TYPE_PREF.get(vtype, 9), v))
-        cands.sort(key=lambda t: (t[0], t[1]))
-        return list(dict.fromkeys(v for _, _, v in cands))
+            for i, v in enumerate(vals):
+                ctx_hit = 0 if (want and want & value_ctx.get(v, set())) else 1
+                cands.append((ctx_hit, exact, TYPE_PREF.get(vtype, 9), i, v))
+        cands.sort(key=lambda t: t[:4])
+        return list(dict.fromkeys(t[4] for t in cands))
 
     # ---- 1. identity swap (vertical): send endpoint as attacker, as-is ----- #
     # Only meaningful for endpoints with no victim-specific slot OR privileged ones.
-    if not path_q_slots:
+    if not path_q_slots and not is_self:
         m, u, b, h = ep.fill()
         variants.append(Variant("identity_swap", m, u, b, h, boundary=boundary,
                                  note="same request as a lower-privilege identity",
-                                 cwe="CWE-862"))
+                                 cwe="CWE-862", read_like=read_like))
 
     # ---- 2. foreign-object substitution (horizontal IDOR) ------------------ #
     # fill all path/query id slots with victim values (all slots together)
     if path_q_slots:
-        combos = _slot_value_combos(path_q_slots, victim_value_for)
-        for pv, qv, injected in combos[:8]:
+        combos = _slot_value_combos(path_q_slots, victim_value_for, per_slot=3)
+        for pv, qv, injected in combos[:12]:
             m, u, b, h = ep.fill(path_values=pv, query_values=qv)
             variants.append(Variant("foreign_sub", m, u, b, h, boundary=boundary,
                                      note="victim object id substituted",
-                                     injected=injected, cwe="CWE-639"))
+                                     injected=injected, cwe="CWE-639",
+                                     read_like=read_like,
+                                     rebuild=_rebuilder(ep, pv, qv)))
 
     # ---- 3. body id substitution (BOLA in JSON body) ----------------------- #
     body_slots = [s for s in id_slots if s.loc == "body"]
@@ -120,7 +214,8 @@ def build_variants(ep: Endpoint, attacker: dict, victim: dict,
             m, u, b, h = ep.fill(body_values=bv)
             variants.append(Variant("foreign_sub_body", m, u, b, h, boundary=boundary,
                                      note="victim id in body", injected=injected,
-                                     cwe="CWE-639"))
+                                     cwe="CWE-639", read_like=read_like,
+                                     rebuild=_rebuilder(ep, bv=bv)))
 
     # ---- 4. mixed ownership (victim container + attacker principal) -------- #
     if len(path_q_slots) >= 2 and attacker_principal:
@@ -129,12 +224,13 @@ def build_variants(ep: Endpoint, attacker: dict, victim: dict,
         cvals = victim_value_for(container)
         if cvals and _compatible(member.type, _vtype_of(attacker_principal)):
             pv = {container.name: cvals[0], member.name: attacker_principal}
-            body = dict(PRIV_FIELDS) if ep.sample_body is not None or ep.method != "GET" else None
-            bvals = {"role": "owner"}
+            bvals = {"role": "owner"} if ep.method not in SAFE_METHODS else None
             m, u, b, h = ep.fill(path_values=pv, body_values=bvals)
             variants.append(Variant("mixed_ownership", m, u, b, h, boundary="vertical",
                                      note="attacker principal into victim-owned container",
-                                     injected=[cvals[0]], cwe="CWE-639"))
+                                     injected=[cvals[0]], cwe="CWE-639",
+                                     read_like=read_like,
+                                     rebuild=_rebuilder(ep, pv, bv=bvals)))
 
     # ---- 5. parameter pollution ------------------------------------------- #
     if path_q_slots and attacker_principal:
@@ -142,11 +238,14 @@ def build_variants(ep: Endpoint, attacker: dict, victim: dict,
         cand = victim_value_for(slot)
         if cand and slot.loc == "query":
             # ?param=own&param=victim (both values)
-            m, u, b, h = ep.fill(query_values={slot.name: attacker_principal})
+            qv = {slot.name: attacker_principal}
+            m, u, b, h = ep.fill(query_values=qv)
             u2 = u + ("&" if "?" in u else "?") + f"{slot.name}={cand[0]}"
             variants.append(Variant("param_pollution", m, u2, b, h, boundary=boundary,
                                      note="duplicate param own+victim", injected=[cand[0]],
-                                     cwe="CWE-639"))
+                                     cwe="CWE-639", read_like=read_like,
+                                     rebuild=_rebuilder(ep, qv=qv,
+                                                        pollution=(slot.name, cand[0]))))
 
     # ---- 6. mass assignment (privilege field injection) ------------------- #
     if ep.method in ("POST", "PUT", "PATCH"):
@@ -162,7 +261,7 @@ def build_variants(ep: Endpoint, attacker: dict, victim: dict,
     # Only when there's no path/query id slot to substitute (header is then the
     # only injection vector). Sweep the victim's top identity ints (user id may
     # not be the first int owned) across a few common id headers.
-    if not path_q_slots:
+    if not path_q_slots and not is_self:
         hdr_vals = (victim_vals.get("int", [])[:2] + victim_vals.get("uuid", [])[:1])
         for val in hdr_vals:
             for hdr in ID_HEADERS[:4]:
@@ -170,21 +269,24 @@ def build_variants(ep: Endpoint, attacker: dict, victim: dict,
                 h = dict(h); h[hdr] = str(val)
                 variants.append(Variant("header_inject", m, u, b, h, boundary=boundary,
                                          note=f"victim id in {hdr}", injected=[val],
-                                         cwe="CWE-639"))
+                                         cwe="CWE-639", read_like=read_like,
+                                         rebuild=_rebuilder(ep, hv={hdr: str(val)})))
 
     # ---- 8/9. escalation variants — only where the attacker is denied ----- #
     # No point bypassing/tampering an endpoint the attacker already reaches.
     if base_denied:
-        if attacker_is_jwt and jwt_tamper_fn is not None:
-            m, u, b, h = ep.fill()
-            variants.append(Variant("jwt_tamper", m, u, b, h, token_transform=jwt_tamper_fn,
-                                     boundary="vertical", note="elevated/forged JWT claims",
-                                     cwe="CWE-287"))
+        if attacker_is_jwt and jwt_tamper_fns:
+            for tlabel, fn in jwt_tamper_fns:
+                m, u, b, h = ep.fill()
+                variants.append(Variant("jwt_tamper", m, u, b, h, token_transform=fn,
+                                         boundary="vertical",
+                                         note=f"forged JWT ({tlabel})",
+                                         cwe="CWE-287", read_like=read_like))
         base_url = ep.fill()[1]
         for label, mutated in _path_bypasses(base_url):
             variants.append(Variant("bypass_path", ep.method, mutated, ep.fill()[2], {},
                                      boundary="vertical", note=f"path bypass: {label}",
-                                     cwe="CWE-862"))
+                                     cwe="CWE-862", read_like=read_like))
         for verb in _verb_swaps(ep.method):
             variants.append(Variant("bypass_verb", verb, base_url, None,
                                      {"X-HTTP-Method-Override": ep.method},

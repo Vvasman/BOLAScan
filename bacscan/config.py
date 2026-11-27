@@ -166,6 +166,9 @@ class DiscoveryConfig(BaseModel):
     import_files: list[str] = Field(default_factory=list)
     graphql_paths: list[str] = Field(default_factory=lambda: ["/graphql", "/api/graphql"])
     seed_paths: list[str] = Field(default_factory=list)  # extra URLs to seed the crawl
+    # endpoint signatures (globs) that are POST-but-read-only (search/report),
+    # so they're tested in read-only mode instead of routed to the canary engine
+    read_only_posts: list[str] = Field(default_factory=list)
 
 
 class ScanConfig(BaseModel):
@@ -208,11 +211,12 @@ class ScanConfig(BaseModel):
         pairs: list[tuple[Role, Role]] = []
         for atk in self.roles:
             for vic in self.roles:
-                if atk.name == vic.name:
-                    continue
-                if vic.is_anonymous:
+                if atk.name == vic.name or vic.is_anonymous:
                     continue  # nothing privileged to steal from anon
-                if atk.level <= vic.level:
+                cross_tenant = (atk.tenant and vic.tenant and atk.tenant != vic.tenant)
+                # vertical (low reaching high/equal) OR any cross-tenant pair,
+                # including a tenant-A admin reaching tenant-B (missed before).
+                if atk.level <= vic.level or cross_tenant:
                     pairs.append((atk, vic))
         return pairs
 

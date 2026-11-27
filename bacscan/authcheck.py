@@ -9,6 +9,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Optional
 
+from .auth import jwt_tools
 from .auth.base import Identity, Request
 from .auth.factory import build_identity
 from .config import ScanConfig
@@ -22,6 +23,29 @@ class RoleCheck:
     principal: Optional[str]
     whoami_status: Optional[int]
     error: Optional[str] = None
+    live_status: Optional[int] = None
+
+
+def _looks_anon(resp) -> bool:
+    from .engine.diff import is_denied_body
+    return resp.status in (401, 403) or is_denied_body(resp.text)
+
+
+def _token_of(ident) -> Optional[str]:
+    for attr in ("token", "_token"):
+        t = getattr(ident.provider, attr, None)
+        if t:
+            return t
+    return None
+
+
+def _jwt_live(token: str) -> tuple[bool, str]:
+    import time
+    claims = jwt_tools.decode_claims(token) or {}
+    exp = claims.get("exp")
+    if isinstance(exp, (int, float)) and exp < time.time():
+        return False, f"expired (exp={int(exp)})"
+    return True, "unexpired"
 
 
 def _dig(obj, dotted):
@@ -88,14 +112,31 @@ async def run_auth_check(cfg: ScanConfig) -> list[RoleCheck]:
                 principal, status = await _resolve_principal(ident, cfg.target)
                 rc.principal = principal
                 rc.whoami_status = status
-                # logged_in = we have a principal OR a whoami 200 OR provider has token
-                rc.logged_in = bool(principal) or status == 200 or \
-                    ident.provider.principal_hint() is not None
-                if not rc.logged_in and role.whoami is None:
-                    # no whoami configured and opaque token: do a soft probe on target
+                # A principal from OFFLINE JWT decode proves nothing about the
+                # session being live (an expired token still decodes). Require a
+                # live request that succeeds; for whoami that's the 200 we already
+                # have, otherwise probe the target.
+                token = _token_of(ident)
+                if status == 200:
+                    rc.logged_in = True
+                elif token and jwt_tools.looks_like_jwt(token):
+                    # A JWT decodes fine even when expired/revoked (the B2 trap).
+                    # Require the token to be unexpired; if a whoami exists it has
+                    # already been tried above.
+                    live, why = _jwt_live(token)
+                    rc.logged_in = live
+                    rc.principal = rc.principal or principal
+                    if not live:
+                        rc.error = rc.error or f"JWT not usable: {why}"
+                else:
+                    # opaque token / cookie: a live probe is the only signal
                     resp = await ident.send(Request("GET", cfg.target))
-                    rc.logged_in = resp.status < 400
+                    rc.live_status = resp.status
+                    rc.logged_in = resp.status < 400 and not _looks_anon(resp)
                     rc.principal = rc.principal or f"opaque:{role.name}"
+                    if resp.status in (401, 403):
+                        rc.error = rc.error or (f"credentials rejected (live probe "
+                                                f"{resp.status}) — may be expired/invalid")
             except Exception as e:
                 rc.error = str(e)
             checks.append(rc)

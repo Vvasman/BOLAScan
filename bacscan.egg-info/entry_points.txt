@@ -1,2 +1,0 @@
-[console_scripts]
-bacscan = bacscan.cli:app

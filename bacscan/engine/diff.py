@@ -17,10 +17,19 @@ VOLATILE_KEYS = re.compile(
     r"(time|date|ts|timestamp|created|updated|modified|expires|exp|iat|nonce|"
     r"csrf|token|etag|request_?id|trace|seed|random|now)", re.I)
 
-DENIED_BODY = re.compile(
-    r'("error"\s*:\s*"(forbidden|unauthorized|access[_ ]?denied|not[_ ]?allowed|'
-    r'permission|denied)"|access denied|not authori[sz]ed|forbidden|'
-    r'you (do not|don\'?t) have permission|insufficient (privileg|permission))', re.I)
+DENY_TEXT = re.compile(
+    r'(forbidden|unauthori[sz]ed|access[_ ]?denied|not[_ ]?allowed|permission|denied|'
+    r'not authori[sz]ed|you (do not|don\'?t) have permission|insufficient '
+    r'(privileg|permission|scope)|not permitted)', re.I)
+# keys under which an API puts its error text
+ERROR_KEYS = ("error", "errors", "message", "detail", "msg", "error_description",
+              "reason")
+# envelope keys that may sit next to an error without making it "data"
+# (incl. RFC 7807 problem+json: type/title/status/instance)
+ENVELOPE_KEYS = ("code", "status", "status_code", "statusCode", "data", "type", "title",
+                 "instance", "path", "timestamp", "success", "ok", "error_code")
+# payload keys whose presence means "this is data, not an error envelope"
+DATA_KEYS = ("data", "result", "results", "items", "item", "records")
 
 
 def parse(body: Optional[str]) -> Any:
@@ -59,9 +68,32 @@ def similarity(a: Optional[str], b: Optional[str]) -> float:
 
 
 def is_denied_body(body: Optional[str]) -> bool:
+    """A soft deny ("200 but forbidden"). Only an error-SHAPED response counts:
+      * JSON object whose error/message/detail text reads as a denial and which
+        carries no real data payload (GraphQL: errors + null data);
+      * a short non-JSON body reading as a denial.
+    A real object that merely contains the word "forbidden" (a film title, a
+    policy text) is NOT a denial."""
     if not body:
         return False
-    return bool(DENIED_BODY.search(body[:5000]))
+    data = parse(body)
+    if isinstance(data, dict):
+        payload = [k for k in DATA_KEYS if data.get(k) not in (None, {}, [])]
+        if "data" in data and isinstance(data.get("data"), dict) and \
+                all(v is None for v in data["data"].values()):
+            payload = [k for k in payload if k != "data"]   # GraphQL null data
+        if payload:
+            return False
+        err_text = " ".join(json.dumps(data[k], default=str) for k in ERROR_KEYS if k in data)
+        if not err_text:
+            return False
+        # an error envelope is small; a big object with a 'title' is just data
+        other = [k for k in data if k not in ERROR_KEYS and k not in ENVELOPE_KEYS]
+        return bool(DENY_TEXT.search(err_text)) and len(other) <= 1
+    if isinstance(data, list):
+        return False
+    text = body.strip()
+    return len(text) <= 1000 and bool(DENY_TEXT.search(text))
 
 
 def find_markers(body: Optional[str], markers: list[str]) -> list[str]:

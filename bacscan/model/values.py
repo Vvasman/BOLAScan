@@ -16,9 +16,50 @@ real user id.
 """
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import urlparse
+
+_IDISH = re.compile(r"^(\d+|[0-9a-fA-F-]{24,36}|\{[^}]*\})$")
+
+
+def _norm(tok: str) -> str:
+    tok = tok.lower().strip("{}")
+    tok = re.sub(r"(_?(id|uuid|guid|key|no|num))$", "", tok)
+    return tok[:-1] if tok.endswith("s") and len(tok) > 3 else tok
+
+
+def value_context(source_url: str, json_path: str) -> set[str]:
+    """Resource words a harvested value was seen under, for slot affinity.
+
+    URL value  (json_path 'segN')        -> the path segment before it
+    body value ('$.order_id')            -> 'order'
+    body value ('$.id' / '$[0].id')      -> parent key, else the response URL's
+                                            last non-id path segment
+    """
+    ctx: set[str] = set()
+    path = urlparse(source_url or "").path if source_url and "://" in source_url else ""
+    parts = path.split("/")
+    m = re.fullmatch(r"seg(\d+)", json_path or "")
+    if m:
+        i = int(m.group(1))
+        if 0 < i < len(parts) and parts[i - 1] and not _IDISH.match(parts[i - 1]):
+            ctx.add(_norm(parts[i - 1]))
+        return {c for c in ctx if c}
+    keys = re.findall(r"\.([^.\[\]]+)", json_path or "")
+    leaf = keys[-1] if keys else ""
+    n = _norm(leaf)
+    if n and n != "id" and leaf.lower() not in ("id", "uuid", "_id", "guid"):
+        ctx.add(n)
+    else:
+        if len(keys) >= 2:
+            ctx.add(_norm(keys[-2]))
+        segs = [x for x in parts if x and not _IDISH.match(x)]
+        if segs:
+            ctx.add(_norm(segs[-1]))
+    return {c for c in ctx if c}
 
 
 @dataclass

@@ -16,7 +16,7 @@ from typing import Any, Optional
 import httpx
 
 from . import jwt_tools
-from .base import AuthProvider, Request, Response
+from .base import AuthProvider, Request, Response, cookie_domain
 
 
 class AnonProvider(AuthProvider):
@@ -82,8 +82,9 @@ class CookieProvider(AuthProvider):
         return req
 
     async def ensure(self, client: httpx.AsyncClient) -> None:
+        dom = cookie_domain(self.target)
         for k, v in self.cookies.items():
-            client.cookies.set(k, v)
+            client.cookies.set(k, v, domain=dom)
         if self.csrf:
             await self._discover_csrf(client)
 

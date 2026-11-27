@@ -36,9 +36,11 @@ class Endpoint:
     method: str
     skeleton_url: str                 # with {placeholders}
     slots: list[Slot] = field(default_factory=list)
-    sample_body: Any = None
+    sample_body: Any = None           # a REQUEST body (never a response)
     source: str = ""
     db_id: Optional[int] = None
+    operation: Optional[str] = None   # GraphQL operation name (many ops share one URL)
+    sample_response: Any = None       # a response body observed for this endpoint
 
     # ---- signature for dedupe --------------------------------------------- #
     def signature(self) -> str:
@@ -51,7 +53,8 @@ class Endpoint:
                 segs.append("{}")
             else:
                 segs.append(seg)
-        return f"{self.method} {'/'.join(segs)}"
+        sig = f"{self.method} {'/'.join(segs)}"
+        return f"{sig}#{self.operation}" if self.operation else sig
 
     # ---- slot access ------------------------------------------------------ #
     def path_slots(self) -> list[Slot]:
@@ -82,8 +85,12 @@ class Endpoint:
             q.update({k: str(v) for k, v in query_values.items()})
         url = urlunparse((p.scheme, p.netloc, path, p.params, urlencode(q), p.fragment))
 
-        # body
-        body = json.loads(json.dumps(self.sample_body)) if self.sample_body else None
+        # body — GET/HEAD never carry one (a body on a read is never what the app sent)
+        if self.method.upper() in ("GET", "HEAD"):
+            body = None
+            body_values = None
+        else:
+            body = json.loads(json.dumps(self.sample_body)) if self.sample_body else None
         if body_values:
             if not isinstance(body, dict):
                 body = {}
@@ -110,6 +117,7 @@ class Endpoint:
         return {"method": self.method, "template": self.signature(),
                 "params": [s.__dict__ for s in self.slots],
                 "sample_url": self.skeleton_url, "sample_body": self.sample_body,
+                "sample_response": self.sample_response,
                 "source": self.source}
 
     @classmethod
@@ -121,9 +129,18 @@ class Endpoint:
                 body = json.loads(row["sample_body"])
             except Exception:
                 body = None
+        resp = None
+        keys = row.keys()
+        if "sample_response" in keys and row["sample_response"]:
+            try:
+                resp = json.loads(row["sample_response"])
+            except Exception:
+                resp = None
+        template = row["template"] or ""
+        op = template.split("#", 1)[1] if "#" in template else None
         return cls(method=row["method"], skeleton_url=row["sample_url"] or "",
                    slots=slots, sample_body=body, source=row["source"] or "",
-                   db_id=row["id"])
+                   db_id=row["id"], operation=op, sample_response=resp)
 
     @classmethod
     def from_concrete(cls, method: str, url: str, body: Any, source: str = "") -> "Endpoint":
@@ -168,16 +185,34 @@ def _fill_path_in_order(path: str, path_slots: list[Slot], values: dict[str, str
     return out
 
 
-def _set_json_path(obj: dict, path: str, value: Any) -> None:
-    """Set a value at a simple $.a.b or field name path."""
+def _set_json_path(obj: Any, path: str, value: Any) -> None:
+    """Set a value at a simple $.a.b / $.a[0].b / field-name path (lists ok)."""
     if path.startswith("$."):
         path = path[2:]
-    parts = re.split(r"\.|\[|\]", path)
-    parts = [p for p in parts if p]
+    elif path.startswith("$"):
+        path = path[1:]
+    parts = [p for p in re.split(r"\.|\[|\]", path) if p]
     cur = obj
     for i, part in enumerate(parts):
         last = i == len(parts) - 1
+        key: Any = int(part) if (isinstance(cur, list) and part.isdigit()) else part
+        if isinstance(cur, list):
+            if not isinstance(key, int):
+                return
+            while len(cur) <= key:
+                cur.append(None)
+            if last:
+                cur[key] = value
+            else:
+                if not isinstance(cur[key], (dict, list)):
+                    cur[key] = [] if parts[i + 1].isdigit() else {}
+                cur = cur[key]
+            continue
         if last:
-            cur[part] = value
+            cur[key] = value
         else:
-            cur = cur.setdefault(part, {})
+            nxt = cur.get(key)
+            if not isinstance(nxt, (dict, list)):
+                nxt = [] if parts[i + 1].isdigit() else {}
+                cur[key] = nxt
+            cur = nxt

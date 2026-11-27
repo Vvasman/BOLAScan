@@ -56,13 +56,15 @@ def _claims_values(cfg: ScanConfig, graph: ValueGraph, store: Store) -> None:
 
 
 def run_harvest(cfg: ScanConfig) -> int:
-    store = Store.latest()
+    store = Store.latest(target=cfg.target)
+    store.db.execute("DELETE FROM values_")   # harvest is re-runnable
     graph = ValueGraph()
     _claims_values(cfg, graph, store)
 
     rows = store.db.execute(
-        "SELECT role, method, url, resp_body, status FROM requests "
+        "SELECT role, method, url, resp_body, status, content_type FROM requests "
         "WHERE role IS NOT NULL AND role != ''").fetchall()
+    parse_failures = 0
 
     # public context = any URL anon could read (2xx)
     public_urls = {r["url"] for r in rows
@@ -81,13 +83,18 @@ def run_harvest(cfg: ScanConfig) -> int:
             if p.get("value") and p.get("type"):
                 ident = (not is_public) and bool(
                     IDENTITY_FIELD.search(p["name"]) or SELF_ENDPOINT.search(row["url"]))
-                graph.observe(str(p["value"]), p["type"], role, "<url>",
+                # keep the URL (not "<url>") so the value's resource context —
+                # the path segment before it — is recoverable for slot affinity
+                graph.observe(str(p["value"]), p["type"], role, row["url"],
                               p.get("json_path") or p["name"], identity=ident)
         # values in the response body
         if row["status"] and 200 <= row["status"] < 300 and row["resp_body"]:
             try:
                 body = json.loads(row["resp_body"])
             except Exception:
+                if "json" in (row["content_type"] or "") or \
+                        row["resp_body"].lstrip()[:1] in ("{", "["):
+                    parse_failures += 1   # JSON we could not read: ids lost
                 continue
             for jpath, val in _flatten_json(body):
                 if not isinstance(val, (str, int)):
@@ -103,5 +110,6 @@ def run_harvest(cfg: ScanConfig) -> int:
         store.add_value(ob.value, ob.vtype, owner or "*", ob.endpoint,
                         ob.json_path, weight)
         count += 1
+    store.set_meta("harvest_parse_failures", str(parse_failures))
     store.set_meta("harvest_done", "1")
     return count

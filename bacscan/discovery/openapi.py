@@ -5,20 +5,37 @@ descriptors, and pulls example values so templated paths can be instantiated.
 """
 from __future__ import annotations
 
-from typing import Any, Optional
+import json
+from typing import Any, Awaitable, Callable, Optional
 
-import httpx
+import yaml
+
+# fetch(method, url, json_body=None) -> Response|None — the caller's scope-gated,
+# rate-limited sender. Discovery never touches a raw HTTP client.
+Fetch = Callable[..., Awaitable[Any]]
 
 
-async def fetch_spec(client: httpx.AsyncClient, base: str, paths: list[str]) -> Optional[dict]:
+def _load_spec_text(text: str, content_type: str, url: str) -> Optional[dict]:
+    try:
+        if "json" in content_type or url.endswith(".json"):
+            return json.loads(text)
+        if "yaml" in content_type or url.endswith((".yaml", ".yml")):
+            return yaml.safe_load(text)
+        return json.loads(text)
+    except Exception:
+        return None
+
+
+async def fetch_spec(fetch: Fetch, base: str, paths: list[str]) -> Optional[dict]:
     for p in paths:
         url = base.rstrip("/") + p
         try:
-            r = await client.get(url, timeout=10)
-            if r.status_code == 200 and "json" in r.headers.get("content-type", ""):
-                data = r.json()
-                if isinstance(data, dict) and ("openapi" in data or "swagger" in data):
-                    return data
+            r = await fetch("GET", url)
+            if r is None or r.status != 200:
+                continue
+            data = _load_spec_text(r.text, r.content_type or "", url)
+            if isinstance(data, dict) and ("openapi" in data or "swagger" in data):
+                return data
         except Exception:
             continue
     return None

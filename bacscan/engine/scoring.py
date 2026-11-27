@@ -44,6 +44,8 @@ class Signals:
     markers_found: list
     attacker_denied_body: bool
     attacker_len: int
+    # markers that survived: present in attacker response AND absent from control+anon
+    markers_unique: list = field(default_factory=list)
     mutating: bool = False
     mutation_confirmed: Optional[bool] = None
     # attacker's own legitimate baseline (normal token / un-bypassed path)
@@ -57,6 +59,18 @@ def _denied(status: Optional[int], denied_body: bool = False) -> bool:
 
 
 def score(sig: Signals) -> tuple[str, float, str, str]:
+    # ---- mutation handling (canary) — FIRST: a write's evidence is the owner
+    # read-back, not the attacker's status code. An unverifiable write must stay
+    # visible as needs_validation, never be silently dropped as "non-2xx".
+    if sig.mutating:
+        if sig.mutation_confirmed is True:
+            return "confirmed", 0.9, sig.cwe, "state change verified by owner read-back"
+        if sig.mutation_confirmed is False:
+            return "rejected", 0.15, sig.cwe, "state change not reflected on owner read-back"
+        return "needs_validation", 0.4, sig.cwe, \
+            "state-changing request not verifiable: no safe canary create/read-back " \
+            "lifecycle (never fired blind)"
+
     a2xx = 200 <= sig.attacker_status < 300
     a_denied = _denied(sig.attacker_status, sig.attacker_denied_body)
 
@@ -64,19 +78,10 @@ def score(sig: Signals) -> tuple[str, float, str, str]:
     if a_denied:
         return "rejected", 0.05, sig.cwe, \
             f"attacker denied (status {sig.attacker_status}, denied_body={sig.attacker_denied_body})"
-    if not a2xx and sig.attacker_status != 204:
+    if not a2xx:
         return "rejected", 0.08, sig.cwe, f"attacker non-2xx ({sig.attacker_status})"
     if sig.sim_anon >= 0.95 and sig.anon_status and 200 <= sig.anon_status < 300:
         return "rejected", 0.1, sig.cwe, "response identical to anonymous (public by design)"
-
-    # ---- mutation handling (canary) --------------------------------------- #
-    if sig.mutating:
-        if sig.mutation_confirmed is True:
-            return "confirmed", 0.9, sig.cwe, "state change verified by owner read-back"
-        if sig.mutation_confirmed is False:
-            return "rejected", 0.15, sig.cwe, "state change not reflected on owner read-back"
-        return "needs_validation", 0.5, sig.cwe, \
-            "state-changing request accepted (2xx) but no owner read-back to confirm"
 
     fam = sig.variant
     if fam in HORIZONTAL_FAMILY:
@@ -90,9 +95,14 @@ def _score_horizontal(sig: Signals) -> tuple[str, float, str, str]:
         return "rejected", 0.12, sig.cwe, \
             "response identical to bogus-id control (injected id ignored / self data)"
 
-    if sig.markers_found:
+    if sig.markers_unique:
         return "confirmed", 0.92, sig.cwe, \
-            f"victim-specific marker(s) in attacker response: {sig.markers_found[:3]}"
+            f"victim-specific marker(s) in attacker response, absent from control/anon: " \
+            f"{sig.markers_unique[:3]}"
+    if sig.markers_found and not sig.markers_unique:
+        # the "victim marker" also appears in the control/anon response -> shared/public
+        return "rejected", 0.12, sig.cwe, \
+            "candidate marker also present in bogus-id control or anon response (not victim-specific)"
 
     victim_ok = sig.victim_status and 200 <= sig.victim_status < 300
     distinct_control = sig.control_status is not None and sig.sim_control < 0.6
@@ -132,10 +142,10 @@ def _score_vertical(sig: Signals) -> tuple[str, float, str, str]:
         # A victim-specific marker proves the attacker got the VICTIM's data (e.g.
         # an unprotected listing leaking another user's email), not just a
         # coincidentally-identical per-caller default (two empty wallets, both 0).
-        if sig.markers_found and has_data:
+        if sig.markers_unique and has_data:
             return "confirmed", 0.85, "CWE-862", \
                 f"lower-privilege identity reached data containing victim-specific " \
-                f"marker(s) {sig.markers_found[:3]} on an endpoint it should not access"
+                f"marker(s) {sig.markers_unique[:3]} on an endpoint it should not access"
         # identical to the victim but no marker: could be shared privileged data OR
         # a per-caller endpoint returning the same default — let the verifier decide.
         if victim_ok and sig.sim_victim >= 0.98 and anon_denied and has_data:
