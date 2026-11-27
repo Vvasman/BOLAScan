@@ -1,4 +1,4 @@
-# BACScan — Progress Log
+# BOLAScan — Progress Log  ·  STATUS: v1 feature-complete & validated
 
 > A fresh session should read this file first, then `docs/auth-research.md` and the approved plan at
 > `~/.claude/plans/claude-we-need-to-hashed-sketch-of-ffd5597a-a0be-4cfa-ace0-eb6d95867145.md`.
