@@ -15,8 +15,8 @@ import httpx
 from .auth.base import Identity, Request
 from .auth.factory import build_identity
 from .config import ScanConfig
-from .discovery import har_import, import_sources, openapi, static_js
-from .model.endpoint import Endpoint
+from .discovery import graphql, har_import, import_sources, openapi, static_js
+from .model.endpoint import Endpoint, Slot
 from .model.templating import extract_params, id_param_slots
 from .scope import RateLimiter, Scope
 from .store import Store
@@ -131,6 +131,22 @@ async def _gather_surface(cfg: ScanConfig, probe_ident: Identity) -> list[dict[s
                             "concrete": None if has_var else url,
                             "body": None, "source": "static_js",
                             "template_only": has_var})
+    except Exception:
+        pass
+
+    # GraphQL introspection — register id-bearing operations as endpoints with an
+    # explicit body id-slot so they appear in the surface and can be substituted.
+    try:
+        ops = await graphql.discover_graphql(probe_ident.client, base,
+                                             cfg.discovery.graphql_paths)
+        for op in ops:
+            ep = Endpoint(method="POST", skeleton_url=op["url"],
+                          slots=[Slot(loc="body", name=op["id_arg"],
+                                      type=None, json_path="$.variables.v", id_like=True)],
+                          sample_body=op["body"], source="graphql")
+            surface.append({"method": "POST", "url": op["url"], "concrete": None,
+                            "body": op["body"], "source": "graphql",
+                            "template_only": True, "endpoint": ep})
     except Exception:
         pass
 

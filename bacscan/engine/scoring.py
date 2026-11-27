@@ -125,15 +125,24 @@ def _score_vertical(sig: Signals) -> tuple[str, float, str, str]:
             return "rejected", 0.12, sig.cwe, \
                 "variant returns the same data the attacker already gets legitimately"
 
-    # identity_swap: lower-priv attacker gets content identical to higher-priv victim
+    # identity_swap: lower-priv attacker reaches an endpoint it shouldn't.
     if sig.variant == "identity_swap":
         victim_ok = sig.victim_status and 200 <= sig.victim_status < 300
         anon_denied = _denied(sig.anon_status)
-        if victim_ok and sig.sim_victim >= 0.98 and anon_denied and has_data:
+        # A victim-specific marker proves the attacker got the VICTIM's data (e.g.
+        # an unprotected listing leaking another user's email), not just a
+        # coincidentally-identical per-caller default (two empty wallets, both 0).
+        if sig.markers_found and has_data:
             return "confirmed", 0.85, "CWE-862", \
-                f"lower-privilege identity received the same privileged resource as the " \
-                f"victim (sim={sig.sim_victim:.2f}) that anonymous cannot access"
-        # same shape different data (per-caller self endpoint) -> not a finding
+                f"lower-privilege identity reached data containing victim-specific " \
+                f"marker(s) {sig.markers_found[:3]} on an endpoint it should not access"
+        # identical to the victim but no marker: could be shared privileged data OR
+        # a per-caller endpoint returning the same default — let the verifier decide.
+        if victim_ok and sig.sim_victim >= 0.98 and anon_denied and has_data:
+            return "needs_validation", 0.5, "CWE-862", \
+                "attacker received content identical to a higher-privilege victim " \
+                "(sim=1.00) but with no victim-specific marker — confirm it is shared " \
+                "privileged data, not a per-caller endpoint returning the same default"
         if victim_ok and 0.5 <= sig.sim_victim < 0.98:
             return "rejected", 0.12, sig.cwe, \
                 "same structure but per-caller data (self endpoint), not cross-boundary access"
