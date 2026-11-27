@@ -85,7 +85,8 @@ def report(config: str = typer.Option(None, "-c", "--config"),
     """Emit findings from the latest run."""
     from .report.render import render_report
     out = render_report(fmt=fmt, min_score=min_score)
-    console.print(out)
+    # raw stdout (no Rich reflow) so piped JSON/markdown stays byte-exact
+    typer.echo(out)
 
 
 @app.command("graph")

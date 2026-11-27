@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BOLAScan findings",
+  "type": "object",
+  "required": ["target", "counts", "findings"],
+  "properties": {
+    "target": {"type": "string"},
+    "counts": {"type": "object"},
+    "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}}
+  },
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "required": ["verdict", "fingerprint", "title", "cwe", "boundary", "boundary_and_result"],
+      "properties": {
+        "verdict": {"enum": ["confirmed", "needs_validation", "rejected"]},
+        "fingerprint": {"type": "string", "description": "stable root-cause id (endpoint+variant+boundary)"},
+        "title": {"type": "string"},
+        "cwe": {"type": "string"},
+        "boundary": {"enum": ["vertical", "horizontal", "tenant", "unauth"]},
+        "score": {"type": "number"},
+        "attacker_role": {"type": "string"},
+        "victim_role": {"type": "string"},
+        "boundary_and_result": {
+          "type": "object",
+          "required": ["lower_trust_principal", "crossed_boundary", "affected", "observed_result"],
+          "properties": {
+            "lower_trust_principal": {"type": "string"},
+            "intended_control": {"type": "string"},
+            "crossed_boundary": {"type": "string"},
+            "affected": {"type": "string"},
+            "observed_result": {"type": "string"}
+          }
+        },
+        "evidence": {"type": "object"},
+        "repro_curl": {"type": "string"},
+        "severity": {
+          "type": "object",
+          "description": "present only when verdict=confirmed",
+          "properties": {
+            "likelihood": {"enum": ["low", "medium", "high", "critical"]},
+            "impact": {"enum": ["low", "medium", "high", "critical"]},
+            "overall_severity": {"enum": ["low", "medium", "high", "critical"]}
+          }
+        },
+        "blockers": {"type": "array", "items": {"type": "string"},
+                     "description": "present only when verdict=needs_validation"},
+        "validation_plan": {"type": "object",
+                            "description": "present only when verdict=needs_validation"}
+      }
+    }
+  }
+}

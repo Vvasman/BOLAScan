@@ -25,7 +25,7 @@ from ..model.endpoint import Endpoint
 from ..model.templating import classify
 from ..scope import RateLimiter, Scope
 from ..store import Store
-from . import canary, diff, mutators
+from . import canary, cors, diff, mutators
 from .scoring import Signals, score
 
 
@@ -201,6 +201,35 @@ async def _run_test_async(cfg: ScanConfig) -> int:
             if verdict == "confirmed":
                 confirmed_fps.add(fp)
             count += 1
+
+        # CORS access-control check (once, with the first authed identity). A
+        # reflected-origin+credentials policy is usually site-wide, so collapse
+        # all affected endpoints into ONE finding keyed to the policy (origin).
+        authed = [r for r in cfg.roles if not r.is_anonymous]
+        if authed:
+            cors_findings = await cors.check_cors(send, idents[authed[0].name],
+                                                  endpoints, scope)
+            if cors_findings:
+                sample = cors_findings[0]
+                fp = "bac-cors-" + _bhash("POLICY", sample["acao"], None)
+                affected = [c["url"] for c in cors_findings]
+                store.upsert_finding(
+                    fp, "confirmed", 0.8, "CWE-942", "unauth", "any-origin", "-", None,
+                    f"permissive CORS (reflects Origin + credentials) on {len(affected)} endpoint(s)",
+                    {"boundary_principal": "any web origin",
+                     "intended_control": "CORS origin allowlist",
+                     "crossed_boundary": "unauth",
+                     "affected": "authenticated user (cross-origin read of their data)",
+                     "observed_result": f"reflects Origin ({sample['acao']}) with "
+                                        f"Access-Control-Allow-Credentials: true on "
+                                        f"{len(affected)} endpoint(s), e.g. {affected[:3]}",
+                     "variant": "cors_reflect", "note": "any site can read authed responses",
+                     "attacker_status": 200, "victim_status": None, "anon_status": None,
+                     "control_status": None, "sim_victim": 0.0, "sim_control": 0.0,
+                     "markers": [], "affected_endpoints": affected,
+                     "sample": {"method": "GET", "url": sample["url"],
+                                "headers": {"Origin": cors.EVIL_ORIGIN}}},
+                    None)
     finally:
         await asyncio.gather(*(i.aclose() for i in idents.values()))
     store.set_meta("test_done", "1")

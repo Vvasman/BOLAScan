@@ -11,6 +11,7 @@ must_find:
   - "groups/{"                    # priv-esc   : PUT /groups/{gid}/members/{uid}
   - "DELETE /api/notes"           # method-gap : non-owner DELETE
   - "users/me"                    # mass-assign: PATCH /api/users/me
+  - "permissive CORS"             # cors-reflect: reflects Origin + credentials
 
 must_not_flag:
   - "on GET /api/me "             # self endpoint (per-caller data)

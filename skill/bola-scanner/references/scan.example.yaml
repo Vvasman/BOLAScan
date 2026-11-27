@@ -1,0 +1,54 @@
+# BOLAScan scan config — one `roles:` entry per identity.
+#   level  : vertical privilege axis (higher = more privileged)
+#   tenant : horizontal/ownership axis (cross-tenant access is flagged separately)
+# An anonymous identity (no `auth:`) is included so unauth access is tested too.
+target: https://staging.example.com
+scope:
+  origins: [https://staging.example.com]
+  deny:                      # never sent, even if discovered
+    - "*/logout*"
+    - "*change-password*"
+    - "DELETE */users/*"
+rate: { rps: 8, concurrency: 4 }
+
+roles:
+  # 1) static bearer (JWT or opaque). role/tenant auto-labelled from JWT claims.
+  - name: admin
+    level: 100
+    tenant: t1
+    auth: { type: bearer, token: "eyJhbGci..." }
+    whoami: /api/me            # needed for opaque tokens (no claims to read)
+
+  # 2) scripted login (preferred when tokens expire — enables mid-scan re-auth)
+  - name: alice
+    level: 10
+    tenant: t1
+    auth:
+      type: login_flow
+      kind: json               # json | form | browser
+      url: /api/login
+      payload: { username: alice, password: "<pw>" }
+      token_json_path: token   # dotted path to the token in the response
+
+  # 3) session cookie + CSRF (PHP/Rails/Django/Express ...)
+  - name: bob
+    level: 10
+    tenant: t2
+    auth:
+      type: cookie
+      cookies: { PHPSESSID: "<sid>" }
+      csrf: true               # auto-discover XSRF-TOKEN -> X-XSRF-TOKEN etc.
+
+  # 4) anonymous
+  - name: anon
+    level: 0
+
+discovery:
+  use_browser: true            # Playwright crawl (runtime XHR + bodies)
+  openapi_paths: [/openapi.json, /swagger.json, /api-docs]
+  # import pre-mapped surface (ReconSpider/katana/gau/waybackurls/Burp/ZAP):
+  import_files: []             # e.g. [recon/katana.jsonl, recon/urls.txt]
+  har_files: []
+
+mutations:
+  enabled: false               # or pass --allow-mutations; writes use the safe canary engine

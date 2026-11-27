@@ -38,7 +38,8 @@ by using dynamic harvested values, not blind token-swap replay.
 - [x] 3. discovery/ (openapi, har_import, static_js, import_sources[ReconSpider/katana/gau/...], browser_crawler). graphql pending.
 - [x] 4. model/ templating + values (identity-context ownership) + harvest. Solves int-id-vs-product-id collision via anon-public-context.
 - [ ] 5. engine/ mutators, replay, diff, scoring (no mutations yet)
-- [x] 6. canary mutation engine DONE (create->attack->owner-read-back->cleanup; self-escalation for mass-assign; destructive-delete). bypass+jwt-tamper DONE. CORS + graphql PENDING.
+- [x] 6. canary mutation engine + CORS check DONE. graphql discovery PENDING (REST-complete). CORS collapsed to 1 site-wide finding.
+         (was) canary mutation engine DONE (create->attack->owner-read-back->cleanup; self-escalation for mass-assign; destructive-delete). bypass+jwt-tamper DONE. CORS + graphql PENDING.
          LAB: 8/8 planted vulns confirmed (incl. group priv-esc, DELETE method-gap, mass-assign), 0 FP controls. Mutations deferred to 2nd pass + always-restore to avoid contamination.
 - [ ] 7. report/ + SKILL.md + grading-rubric.md + install.sh
 - [ ] 8. e2e tuning loop (Juice Shop + custom labs); recall/precision targets
@@ -57,6 +58,9 @@ bacscan run -c scan.yaml --allow-mutations
 
 ## Perf notes
 - Request volume gated: bypass/jwt_tamper only when attacker base-denied; header_inject only when no path/query id-slot; confirmed fingerprints skipped across pairs. Lab test ~49s at rps=50. Watch this on Juice Shop (much bigger surface) — may need per-endpoint variant caps.
+
+## IMPORTANT robustness note
+- Mutation testing can CONTAMINATE the target if a run is interrupted before restore (e.g. mass-assign leaves a user elevated). Mitigations: mutations deferred to a 2nd pass + ALWAYS-restore. But a killed run can't restore. On a real target, re-seed/restart staging after an interrupted --allow-mutations run. The lab showed this: an interrupted run left alice=admin and all boundary detection broke (0 findings) until lab restart.
 
 ## Open questions / notes for future me
 - pyjwt here is 2.15; alg:none tamper probes must craft tokens manually (pyjwt blocks 'none' by default).
