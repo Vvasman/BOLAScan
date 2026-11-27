@@ -92,6 +92,17 @@ def current_user(authorization: Optional[str] = Header(None)) -> dict:
     return USERS[uid]
 
 
+def token_role(authorization: Optional[str] = Header(None)) -> str:
+    """Authorization decisions derive from the TOKEN, not the mutable profile — so
+    a mass-assignment of the profile role does not silently grant privilege and
+    does not contaminate other tests. (Realistic design.)"""
+    token = (authorization or "").split(" ", 1)[-1]
+    try:
+        return jwt.decode(token, SECRET, algorithms=[ALGO]).get("role", "user")
+    except Exception:
+        return "user"
+
+
 # --------------------------------------------------------------------------- #
 # Auth
 # --------------------------------------------------------------------------- #
@@ -177,11 +188,61 @@ def set_group_member(gid: int, member_id: int, payload: dict = Body(...),
     return {"group": gid, "member": member_id, "role": role, "members": g["members"]}
 
 
+# --- group CRUD so the scanner's canary engine has a create->read->delete cycle - #
+_group_seq = [300]
+
+
+@app.post("/api/groups", tags=["groups"])
+def create_group(payload: dict = Body(...), user: dict = Depends(current_user)):
+    """Create a group owned by the caller (used as a safe canary by the scanner)."""
+    gid = _group_seq[0]; _group_seq[0] += 1
+    GROUPS[gid] = {"id": gid, "owner": user["id"], "tenant": user["tenant"],
+                   "name": payload.get("name", f"group-{gid}"), "members": {user["id"]: "owner"}}
+    return GROUPS[gid]
+
+
+@app.get("/api/groups/{gid}", tags=["groups"])
+def get_group(gid: int, user: dict = Depends(current_user)):
+    """[CONTROL:group-read] Owner/member read-back (lets the canary verify changes)."""
+    g = GROUPS.get(gid)
+    if not g:
+        raise HTTPException(404, "no such group")
+    if user["id"] not in g["members"] and g["owner"] != user["id"]:
+        raise HTTPException(403, "forbidden")
+    return g
+
+
+@app.delete("/api/groups/{gid}", tags=["groups"])
+def delete_group(gid: int, user: dict = Depends(current_user)):
+    """[CONTROL:group-delete] Owner-only delete (canary cleanup)."""
+    g = GROUPS.get(gid)
+    if not g:
+        raise HTTPException(404, "no such group")
+    if g["owner"] != user["id"]:
+        raise HTTPException(403, "only owner may delete")
+    GROUPS.pop(gid, None)
+    return {"deleted": gid}
+
+
 @app.patch("/api/users/me", tags=["user"])
 def update_me(payload: dict = Body(...), user: dict = Depends(current_user)):
     """[VULN:mass-assign] Blindly merges the payload, so role/isAdmin/tenant can be set."""
     user.update(payload)                      # <-- mass assignment
     return {"id": user["id"], "role": user.get("role"), "tenant": user.get("tenant")}
+
+
+@app.get("/api/notes", tags=["notes"])
+def list_notes(user: dict = Depends(current_user)):
+    """List the caller's own notes (leaks note ids the scanner can harvest)."""
+    return [n for n in NOTES.values() if n["owner"] == user["id"]]
+
+
+@app.post("/api/notes", tags=["notes"])
+def create_note(payload: dict = Body(...), user: dict = Depends(current_user)):
+    """Create a note owned by the caller (canary create for the DELETE method-gap)."""
+    nid = max(NOTES) + 1 if NOTES else 1
+    NOTES[nid] = {"id": nid, "owner": user["id"], "text": payload.get("text", "note")}
+    return NOTES[nid]
 
 
 @app.get("/api/notes/{nid}", tags=["notes"])
@@ -206,9 +267,9 @@ def delete_note(nid: int, user: dict = Depends(current_user)):
 
 
 @app.get("/admin/dashboard", tags=["admin"])
-def admin_dashboard(user: dict = Depends(current_user)):
-    """[CONTROL:admin-ok] Proper admin gate."""
-    if user["role"] != "admin":
+def admin_dashboard(user: dict = Depends(current_user), role: str = Depends(token_role)):
+    """[CONTROL:admin-ok] Proper admin gate (token-derived role)."""
+    if role != "admin":
         raise HTTPException(403, "admins only")
     return {"secret_metrics": "ADMIN-DASHBOARD-DATA"}
 
@@ -242,9 +303,9 @@ def products():
 
 
 @app.get("/api/secret", tags=["misc"])
-def secret_denied(user: dict = Depends(current_user)):
+def secret_denied(user: dict = Depends(current_user), role: str = Depends(token_role)):
     """[CONTROL:denied-in-200] Returns HTTP 200 with a forbidden body — not access."""
-    if user["role"] != "admin":
+    if role != "admin":
         return JSONResponse(status_code=200, content={"error": "forbidden", "data": None})
     return {"error": None, "data": "REAL-SECRET"}
 

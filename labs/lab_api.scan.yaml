@@ -22,3 +22,5 @@ roles:
     level: 0
 discovery:
   use_browser: false
+mutations:
+  enabled: false   # overridden by --allow-mutations

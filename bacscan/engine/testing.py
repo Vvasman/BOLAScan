@@ -25,7 +25,7 @@ from ..model.endpoint import Endpoint
 from ..model.templating import classify
 from ..scope import RateLimiter, Scope
 from ..store import Store
-from . import diff, mutators
+from . import canary, diff, mutators
 from .scoring import Signals, score
 
 
@@ -107,6 +107,7 @@ async def _run_test_async(cfg: ScanConfig) -> int:
 
     endpoints = store.load_endpoints()
     anon_name = cfg.anon_role.name if cfg.anon_role else None
+    resmap = canary.build_resource_map(endpoints)
 
     # caches
     victim_cache: dict[tuple, Any] = {}
@@ -128,6 +129,7 @@ async def _run_test_async(cfg: ScanConfig) -> int:
 
     count = 0
     confirmed_fps: set[str] = set()   # skip a root cause once confirmed by any pair
+    deferred_mut: list = []           # mutations run in a second pass, after read-only
     try:
         for ep in endpoints:
             for attacker_role, victim_role in cfg.attack_pairs():
@@ -160,10 +162,23 @@ async def _run_test_async(cfg: ScanConfig) -> int:
                     victim_vals, attacker_principal, attacker_is_jwt, tamper_fn,
                     base_denied=base_denied)
 
+                # a plain collection POST is a *create* — doing it as yourself is
+                # legitimate, not BAC. Only item writes (PUT/PATCH/DELETE on an id)
+                # or nested writes are attackable mutations.
+                ep_is_create = (ep.method == "POST"
+                                and not any(s.loc == "path" for s in ep.slots))
                 for v in variants:
                     if v.mutating and not cfg.mutations.enabled:
-                        continue  # handled by canary engine only
+                        continue  # safe mode: skip all state-changing variants
+                    if v.mutating and ep_is_create:
+                        continue  # creating your own object is not a finding
                     fp = _fingerprint(ep, v.label, v.boundary)
+                    if v.mutating:
+                        # defer ALL mutations until read-only tests finish, so a
+                        # confirmed state change can't contaminate other tests.
+                        deferred_mut.append((ep, v, attacker, victim, attacker_role,
+                                             victim_role, fp))
+                        continue
                     if fp in confirmed_fps:
                         continue  # root cause already confirmed by an earlier pair
                     verdict = await _eval_variant(
@@ -173,6 +188,19 @@ async def _run_test_async(cfg: ScanConfig) -> int:
                     if verdict == "confirmed":
                         confirmed_fps.add(fp)
                     count += 1
+
+        # second pass: mutations (canary engine), after all read-only tests
+        for ep, v, attacker, victim, attacker_role, victim_role, fp in deferred_mut:
+            if fp in confirmed_fps:
+                continue
+            victim_principal = _principal_of(store, victim_role.name)
+            attacker_principal = _principal_of(store, attacker_role.name)
+            verdict = await _eval_mutation(
+                store, send, ep, v, attacker, victim, attacker_role,
+                victim_role, resmap, attacker_principal, victim_principal, fp)
+            if verdict == "confirmed":
+                confirmed_fps.add(fp)
+            count += 1
     finally:
         await asyncio.gather(*(i.aclose() for i in idents.values()))
     store.set_meta("test_done", "1")
@@ -180,6 +208,47 @@ async def _run_test_async(cfg: ScanConfig) -> int:
     cands = store.db.execute(
         "SELECT COUNT(*) c FROM findings WHERE verdict != 'rejected'").fetchone()["c"]
     return cands
+
+
+async def _eval_mutation(store, send, ep, v, attacker, victim, attacker_role,
+                         victim_role, resmap, attacker_principal, victim_principal, fp):
+    """Confirm a state-changing variant via the canary engine (safe read-back)."""
+    result = await canary.run_canary(send, ep, v, attacker, victim, resmap,
+                                     attacker_principal, victim_principal)
+    mutation_confirmed = result.confirmed if result else None
+    detail_note = result.detail if result else "no safe create/read-back lifecycle found"
+    sig = Signals(
+        variant=v.label, boundary=v.boundary, cwe=v.cwe,
+        attacker_status=200 if (result and result.confirmed) else 0,
+        victim_status=None, anon_status=None, control_status=None,
+        sim_victim=0.0, sim_anon=0.0, sim_control=0.0, markers_found=[],
+        attacker_denied_body=False, attacker_len=10,
+        mutating=True, mutation_confirmed=mutation_confirmed,
+    )
+    verdict, sc, cwe, rationale = score(sig)
+    if verdict == "rejected" and sc < 0.2:
+        return verdict
+    aid = store.log_attempt(ep.db_id, attacker_role.name, victim_role.name, v.label,
+                            v.method, v.url, json.dumps(v.body) if v.body else None,
+                            sig.attacker_status, detail_note,
+                            {**sig.__dict__, "canary": result.evidence if result else {}}, None)
+    detail = {
+        "boundary_principal": attacker_role.name,
+        "intended_control": "authorization on " + ep.signature(),
+        "crossed_boundary": v.boundary, "affected": victim_role.name,
+        "observed_result": f"{rationale} — {detail_note}",
+        "variant": v.label, "note": v.note,
+        "attacker_status": sig.attacker_status, "victim_status": None,
+        "anon_status": None, "control_status": None,
+        "sim_victim": 0.0, "sim_control": 0.0, "markers": [],
+        "canary_evidence": result.evidence if result else {},
+        "sample": {"method": v.method, "url": v.url, "body": v.body, "headers": v.extra_headers},
+    }
+    store.upsert_finding(fp, verdict, sc, cwe, v.boundary, attacker_role.name,
+                         victim_role.name, ep.db_id,
+                         f"{v.label} on {ep.signature()} ({attacker_role.name}->{victim_role.name})",
+                         detail, aid)
+    return verdict
 
 
 async def _eval_variant(cfg, store, scope, limiter, send, ep, v, attacker, victim,

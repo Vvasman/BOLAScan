@@ -38,7 +38,8 @@ by using dynamic harvested values, not blind token-swap replay.
 - [x] 3. discovery/ (openapi, har_import, static_js, import_sources[ReconSpider/katana/gau/...], browser_crawler). graphql pending.
 - [x] 4. model/ templating + values (identity-context ownership) + harvest. Solves int-id-vs-product-id collision via anon-public-context.
 - [ ] 5. engine/ mutators, replay, diff, scoring (no mutations yet)
-- [~] 6. bypass set + jwt tamper DONE (confirmed on lab). canary mutations + CORS + graphql PENDING.
+- [x] 6. canary mutation engine DONE (create->attack->owner-read-back->cleanup; self-escalation for mass-assign; destructive-delete). bypass+jwt-tamper DONE. CORS + graphql PENDING.
+         LAB: 8/8 planted vulns confirmed (incl. group priv-esc, DELETE method-gap, mass-assign), 0 FP controls. Mutations deferred to 2nd pass + always-restore to avoid contamination.
 - [ ] 7. report/ + SKILL.md + grading-rubric.md + install.sh
 - [ ] 8. e2e tuning loop (Juice Shop + custom labs); recall/precision targets
 

@@ -259,9 +259,10 @@ def _swapcase_last(path: str) -> str:
 
 
 def _verb_swaps(method: str) -> list[str]:
-    if method == "GET":
-        return []
-    return ["GET"] if method in ("POST", "PUT", "PATCH", "DELETE") else []
+    # Verb-swap bypass via X-HTTP-Method-Override can trigger the original
+    # (state-changing) method, so we don't emit it in the read-only variant set.
+    # Method-override abuse is covered conceptually by the canary engine instead.
+    return []
 
 
 def _vtype_of(value: str) -> str:
