@@ -26,7 +26,8 @@ starting.
 - The engine lives in this repo; run it from the project venv:
   `BOLA=/path/to/BOLAScan; source $BOLA/.venv/bin/activate` (or `$BOLA/.venv/bin/bolascan ...` / `bacscan`).
 - You need: the target URL(s) and credentials/tokens for **≥2 identities** (ideally different
-  privilege levels and/or tenants). An anonymous identity is added automatically.
+  privilege levels and/or tenants). Add an anonymous identity explicitly as a role with no `auth:`
+  block (see the example config) so public-vs-private baselines work.
 
 ## 1. Build the scan config
 Write `scan.yaml` (see `references/scan.example.yaml`). One `roles:` entry per identity with its
@@ -40,15 +41,21 @@ Prefer `login_flow` when tokens expire, so the engine can re-authenticate mid-sc
 
 ## 2. Run the pipeline
 ```
-bacscan auth-check -c scan.yaml      # MUST pass: every role authenticates, is distinct, anon is anon
+bacscan auth-check -c scan.yaml      # MUST pass: every role authenticates (live), is distinct, anon is anon
 bacscan discover   -c scan.yaml      # crawl + OpenAPI/HAR/import + static JS  (per role)
 bacscan harvest    -c scan.yaml      # ValueGraph: which object ids each identity owns
 bacscan test       -c scan.yaml      # rebuild cross-identity requests, score candidates
-#   add --allow-mutations to test write endpoints via the safe canary engine
+#   add --allow-mutations to test write endpoints via the safe (journalled) canary engine
 bacscan report     -c scan.yaml --format md --min-score 0.3
+bacscan show  <fingerprint> -c scan.yaml   # dump stored evidence for one finding (for your refutation)
+bacscan cleanup -c scan.yaml         # undo any mutations left over from an INTERRUPTED --allow-mutations run
 ```
 If `auth-check` reports two roles resolving to the same principal, STOP and fix the config — cross
-tests between them are meaningless.
+tests between them are meaningless. auth-check now does a **live** check (an expired JWT that only
+decodes offline is rejected). Read the report's **Coverage** section: a `SCAN DEGRADED` banner or a
+high `rate_limited`/`auth_lost` tally means absence of findings is unreliable — fix sessions and
+re-run. If `--allow-mutations` was interrupted (killed mid-run), run `bacscan cleanup` and confirm
+the target state before trusting results.
 
 You may import pre-mapped surface (ReconSpider / katana / gau / waybackurls / Burp / ZAP) by listing
 files under `discovery.import_files` — the engine autodetects the format.

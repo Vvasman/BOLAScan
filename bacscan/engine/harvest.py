@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import re
-from urllib.parse import urlparse
 
 from ..auth.factory import build_provider
 from ..auth import jwt_tools
@@ -27,7 +26,7 @@ from ..store import Store
 IDENTITY_FIELD = re.compile(
     r"(^|\.|_)(id|uuid|guid|sub|owner|user_?id|uid|account(_id)?|member(_id)?|"
     r"group_?id|doc(_id)?|order(_id)?|email|username)(\]|$)", re.I)
-SELF_ENDPOINT = re.compile(r"/(me|profile|whoami|account|self|current)", re.I)
+from ..model.templating import is_self_path
 
 
 def _is_identity(json_path: str, url: str) -> bool:
@@ -37,7 +36,7 @@ def _is_identity(json_path: str, url: str) -> bool:
     if "[" in json_path:
         return False
     leaf = json_path.split(".")[-1]
-    return bool(IDENTITY_FIELD.search(leaf) or SELF_ENDPOINT.search(urlparse(url).path))
+    return bool(IDENTITY_FIELD.search(leaf) or is_self_path(url))
 
 
 def _claims_values(cfg: ScanConfig, graph: ValueGraph, store: Store) -> None:
@@ -82,7 +81,7 @@ def run_harvest(cfg: ScanConfig) -> int:
         for p in id_param_slots(url_params):
             if p.get("value") and p.get("type"):
                 ident = (not is_public) and bool(
-                    IDENTITY_FIELD.search(p["name"]) or SELF_ENDPOINT.search(row["url"]))
+                    IDENTITY_FIELD.search(p["name"]) or is_self_path(row["url"]))
                 # keep the URL (not "<url>") so the value's resource context —
                 # the path segment before it — is recoverable for slot affinity
                 graph.observe(str(p["value"]), p["type"], role, row["url"],

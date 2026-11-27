@@ -29,13 +29,11 @@ from __future__ import annotations
 import json
 import re
 import uuid as uuidlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from ..model.endpoint import Endpoint
-from ..model.templating import _flatten_json
-
-SELF_PATH = re.compile(r"/(me|self|profile|account|whoami|current)(/|$)", re.I)
+from ..model.templating import _flatten_json, is_self_path
 # request-body fields that carry free text, where a canary/write marker can go
 TEXT_FIELDS = ("name", "title", "text", "description", "body", "content", "comment",
                "label", "subject", "message", "note", "summary")
@@ -110,7 +108,11 @@ async def run_canary(send, ep: Endpoint, variant, attacker, victim,
     returns a Response (with .status/.text). Returns None if no safe lifecycle."""
     journal = _Journal(store)
     label = variant.label
-    is_self = bool(SELF_PATH.search(ep.skeleton_url))
+    is_self = is_self_path(ep.skeleton_url)
+    if label == "mass_assign_create":
+        name = _resource_name(ep)
+        resource = resmap.get(name) if name else None
+        return await _mass_assign_create(send, ep, variant, attacker, resource, journal)
     if label == "mass_assign":
         if is_self and ep.method in ("PATCH", "PUT", "POST"):
             return await _self_escalation(send, ep, variant, attacker, journal,
@@ -342,6 +344,76 @@ async def _read_self(send, attacker, urls: list[str], want_keys: set[str]):
             return u, data
         fallback = fallback or (u, data)
     return fallback if fallback else (None, None)
+
+
+async def _mass_assign_create(send, ep, variant, attacker, resource,
+                             journal) -> Optional[CanaryResult]:
+    """Create an object with privilege fields injected; confirm the server PERSISTED
+    a field the caller should not control (read the new object back), then delete
+    it. A bare 2xx create is never enough — the field must survive the round trip."""
+    injected = variant.body if isinstance(variant.body, dict) else {}
+    marker = _marker()
+    body = _with_write_marker(dict(injected), marker)
+    cu = ep.fill()[1]
+    jid = journal.begin("mass_assign_create", attacker.name,
+                        {"method": None, "url": None},
+                        detail=f"create-with-privilege on {cu} marker={marker}")
+    created = await send(attacker, "POST", cu, body, variant.extra_headers)
+    if created is None or created.status >= 300:
+        journal.end(jid, "done", f"create rejected ({created.status if created else None})")
+        return CanaryResult(False, "create with privilege fields was rejected", {},
+                            attack_status=created.status if created else None)
+    created_obj = _safe_json(created.text)
+    canary_id = _dig_id(created_obj)
+    # read the object back if we can (independent proof); else trust the create echo
+    readback = created_obj
+    undo = None
+    if resource and resource.read and canary_id is not None:
+        rb = await _readback(send, attacker, resource, canary_id)
+        if rb is not None and rb.status == 200:
+            readback = _safe_json(rb.text)
+    if resource and resource.delete and canary_id is not None:
+        du = resource.delete.fill(path_values={_first_slot(resource.delete): canary_id})[1]
+        undo = {"method": "DELETE", "url": du, "body": None}
+        journal.update(jid, undo)
+    persisted = _privilege_persisted(readback, injected)
+    try:
+        return CanaryResult(
+            confirmed=bool(persisted),
+            detail=(f"server persisted attacker-controlled field(s) on create: {persisted}"
+                    if persisted else
+                    "privilege fields were not persisted on the created object"),
+            evidence={"created_id": canary_id, "create_status": created.status,
+                      "persisted": persisted,
+                      "created_obj": _subset(readback, injected) if isinstance(readback, dict) else None},
+            attack_status=created.status)
+    finally:
+        if undo:
+            r = await send(attacker, "DELETE", undo["url"], None, None)
+            journal.end(jid, "done" if (r and (r.status < 300 or r.status in (404, 410)))
+                        else "failed", f"canary {canary_id} cleanup")
+        else:
+            journal.end(jid, "orphaned", f"no delete endpoint for created {canary_id}")
+
+
+def _privilege_persisted(obj: Any, injected: dict) -> Optional[str]:
+    """An injected privilege field that actually appears (changed) in the created
+    object's representation."""
+    if not isinstance(obj, dict):
+        return None
+    # Only UNAMBIGUOUS privilege grants count at create time. A `tenant` echo is
+    # excluded: a created object carrying the creator's own tenant is normal, not
+    # an attacker-controlled assignment (it would falsely confirm for same-tenant
+    # pairs). Role elevation and privilege booleans are unambiguous.
+    for k, v in injected.items():
+        if k.lower() in TEXT_FIELDS:
+            continue
+        if k in obj:
+            if k in ("role", "roles") and str(obj[k]).lower() in ELEVATED_ROLES:
+                return f"{k}={obj[k]!r}"
+            if k in PRIV_BOOL_KEYS and obj[k] is True:
+                return f"{k}=True"
+    return None
 
 
 async def _self_escalation(send, ep, variant, attacker, journal,

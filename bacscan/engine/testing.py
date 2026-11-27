@@ -24,8 +24,7 @@ import json
 import uuid as uuidlib
 from typing import Any, Optional
 
-from ..auth.base import Identity, Request
-from ..auth.factory import build_identity, build_provider
+from ..auth.factory import build_identity
 from ..auth import jwt_tools
 from ..config import ScanConfig, Role
 from ..model.endpoint import Endpoint
@@ -156,15 +155,23 @@ async def _run_test_async(cfg: ScanConfig) -> int:
         tamper_fns = jwt_tools.all_tamper_variants(token) if attacker_is_jwt else []
         tamper_fns = [(lbl, (lambda t, _l=lbl: _apply_tamper(t, _l))) for lbl, _ in tamper_fns]
 
-        bkey = (attacker_role.name, ep.signature())
-        if bkey not in base_cache:
-            bm, bu, bb, bh = ep.fill()
-            base_cache[bkey] = await send(attacker, bm, bu, bb)
-        base_resp = base_cache[bkey]
-        base_denied = (base_resp is None or base_resp.status in (401, 403, 404)
-                       or diff.is_denied_body(base_resp.text))
+        # Base-response probe (gates escalation variants to where the attacker is
+        # denied). NEVER send it for a write method — that would fire a state change
+        # during the read-only phase. For write endpoints assume denied (escalation
+        # variants on them are mutating and handled by the canary engine anyway).
+        read_like0 = mutators.is_read_like(ep, cfg.discovery.read_only_posts)
+        if ep.method in ("GET", "HEAD") or read_like0:
+            bkey = (attacker_role.name, ep.signature())
+            if bkey not in base_cache:
+                bm, bu, bb, bh = ep.fill()
+                base_cache[bkey] = await send(attacker, bm, bu, bb)
+            base_resp = base_cache[bkey]
+            base_denied = (base_resp is None or base_resp.status in (401, 403, 404)
+                           or diff.is_denied_body(base_resp.text))
+        else:
+            base_denied = True
 
-        read_like = mutators.is_read_like(ep, cfg.discovery.read_only_posts)
+        read_like = read_like0
         variants = mutators.build_variants(
             ep, {"level": attacker_role.level, "tenant": attacker_role.tenant},
             {"level": victim_role.level, "tenant": victim_role.tenant},
@@ -179,7 +186,7 @@ async def _run_test_async(cfg: ScanConfig) -> int:
                 cov.append((ep.signature(), attacker_role.name, victim_role.name,
                             v.label, "skipped", "mutating; --allow-mutations off"))
                 continue
-            if v.mutating and ep_is_create:
+            if v.mutating and ep_is_create and v.label != "mass_assign_create":
                 cov.append((ep.signature(), attacker_role.name, victim_role.name,
                             v.label, "skipped", "self-create (not a boundary)"))
                 continue
@@ -375,7 +382,7 @@ async def _eval_variant(cfg, store, scope, send, ep, v, attacker, victim,
             self_status = self_r.status
             self_denied = self_r.status in (401, 403) or diff.is_denied_body(self_r.text)
             self_sim = diff.similarity(a.text, self_r.text)
-    elif v.label in ("bypass_path", "bypass_verb"):
+    elif v.label in ("bypass_path", "bypass_verb", "bypass_header"):
         base_m, base_u, base_b, base_h = ep.fill()
         self_r = await send(attacker, base_m, base_u, base_b)
         if self_r:
@@ -406,6 +413,7 @@ async def _eval_variant(cfg, store, scope, send, ep, v, attacker, victim,
         attacker_len=diff.body_len(a.text),
         mutating=v.mutating,
         self_status=self_status, self_denied=self_denied, self_sim=self_sim,
+        ctx_match=getattr(v, "ctx_match", True),
     )
     verdict, sc, cwe, rationale = score(sig)
     if verdict == "rejected" and sc < 0.2:

@@ -19,13 +19,14 @@ roles:
     auth: { type: bearer, token: "eyJhbGci..." }
     whoami: /api/me            # needed for opaque tokens (no claims to read)
 
-  # 2) scripted login (preferred when tokens expire — enables mid-scan re-auth)
+  # 2) scripted login (preferred when tokens expire — the engine re-authenticates
+  #    mid-scan on 401/expiry so a dead session can't silently void findings)
   - name: alice
     level: 10
     tenant: t1
     auth:
       type: login_flow
-      kind: json               # json | form | browser
+      kind: json               # json | form  (browser login is not yet implemented)
       url: /api/login
       payload: { username: alice, password: "<pw>" }
       token_json_path: token   # dotted path to the token in the response
@@ -44,11 +45,14 @@ roles:
     level: 0
 
 discovery:
-  use_browser: true            # Playwright crawl (runtime XHR + bodies)
+  use_browser: true            # Playwright crawl (runtime XHR + bodies); never fires writes
   openapi_paths: [/openapi.json, /swagger.json, /api-docs]
   # import pre-mapped surface (ReconSpider/katana/gau/waybackurls/Burp/ZAP):
   import_files: []             # e.g. [recon/katana.jsonl, recon/urls.txt]
   har_files: []
+  # POST endpoints that only READ (search/report) — tested in read-only mode
+  # instead of routed to the canary engine. Globs over "METHOD /template".
+  read_only_posts: []          # e.g. ["POST /api/search", "POST /api/*/report"]
 
 mutations:
   enabled: false               # or pass --allow-mutations; writes use the safe canary engine

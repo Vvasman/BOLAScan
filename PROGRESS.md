@@ -1,7 +1,35 @@
-# BOLAScan — Progress Log  ·  STATUS: v1 feature-complete & validated
+# BOLAScan — Progress Log  ·  STATUS: v1 hardened (P0–P4 of the critique remediation)
 
-> A fresh session should read this file first, then `docs/auth-research.md` and the approved plan at
-> `~/.claude/plans/claude-we-need-to-hashed-sketch-of-ffd5597a-a0be-4cfa-ace0-eb6d95867145.md`.
+> A fresh session should read this file first, then `docs/auth-research.md`.
+
+## Hardening pass (2026-11-28, branch `hardening`)
+An independent critique (plan: `~/.claude/plans/i-need-you-to-starry-meerkat-of-*.md`) found the
+core design sound but the surrounding code unsafe/blind/FP-prone and the validation overstated.
+Remediation done, with a regression test per bug:
+
+- **P0 safety:** cookies scoped to target host; discovery + browser crawl run through the scope
+  gate + limiter; crawler sends auth only in-origin and never fires writes; mutation journal +
+  `bacscan cleanup` (smoke-tested: undoes an orphaned canary); canary pre-checks the owner read.
+- **P1 no silent FN:** `SessionGuard` (re-login on expiry, 429 backoff, per-identity outcome
+  tally); live auth-check (expired JWT rejected); unverifiable writes → needs_validation; full
+  bodies kept for harvest; read-like POST/GraphQL tested read-only; per-op GraphQL signatures;
+  store bound to target (`--run`); cross-tenant admin pairs; resource-context value affinity;
+  coverage ledger + `SCAN DEGRADED` banner.
+- **P2 FP fixes:** structural bogus-id control; shape-aware soft-deny; markers unique vs
+  control+anon; canary confirm by field-diff; **ctx-match gate** (markerless sim-match stays
+  needs_validation unless the injected id was a victim-owned object of that resource — kills the
+  shared/reference-data FP); strongest-verdict + affected-pairs merge.
+- **P3 coverage:** mass-assign-on-create, extended path/header bypasses, sequential-id neighbour
+  probe, wired full JWT tamper set. (Still TODO: BFLA-create, write-IDOR marker, BOPLA, browser
+  login.)
+- **P4 honesty:** structural ground truth (method+template+family); lab hardened with anti-overfit
+  traps (429, >20 KB list, "Forbidden" in data, strict-schema create, read-only search POST,
+  mass-assign-create vuln + owner-checked controls) and a request log; e2e now asserts **zero
+  writes in read-only mode**, mutation restore, rate-limit survival, and a coverage section.
+  **`tests/e2e/test_lab_api.py`: 5/5 pass (437s). `tests/unit`: 25/25.**
+
+Base-probe safety bug found by the new e2e and fixed: the base-response probe used to fire the
+endpoint's own method (writes) — now GET/read-like only.
 
 ## What this is
 A scanner for **OWASP A01:2025 Broken Access Control**. User supplies credentials for N roles. The tool

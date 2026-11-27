@@ -21,6 +21,19 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 SLUGID_RE = re.compile(r"^(?=.*\d)[A-Za-z0-9_-]{6,}$")
 
 
+_SELF_WORDS = {"me", "self", "whoami", "current", "profile"}
+
+
+def is_self_path(path: str) -> bool:
+    """True if the URL path's final non-id segment names the caller's own record
+    (/api/me, /users/me, /me/profile). Mid-path matches like /account/statement
+    are NOT self endpoints."""
+    from urllib.parse import urlparse
+    p = urlparse(path).path if "://" in path else path
+    segs = [x for x in p.split("/") if x and not x.startswith("{")]
+    return bool(segs) and segs[-1].lower() in _SELF_WORDS
+
+
 def classify(value: str) -> Optional[str]:
     """Return the identifier type of a value, or None if it's not id-like."""
     v = value

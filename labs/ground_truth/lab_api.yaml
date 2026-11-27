@@ -1,24 +1,38 @@
 # Ground truth for labs/lab_api — what a correct scan must find and must NOT flag.
-# Each `must_find` is matched as a substring against confirmed-finding titles.
-# Each `must_not_flag` must be ABSENT from confirmed-finding titles.
+#
+# Structural matching (hardening): each `must_find` entry is matched against a
+# CONFIRMED finding by (method, template substring, and — when given — variant
+# family), not by a loose title substring. This stops a confirmed finding of the
+# wrong class on the right path from counting as recall.
+#
+# Fields per must_find: {method, path (template substring), family (optional),
+# id (human label)}. A finding matches when finding.method == method AND path is a
+# substring of the endpoint template AND (family omitted OR finding.variant in family).
 
 must_find:
-  - "users/{"                     # idor-int   : GET /api/users/{uid}/profile
-  - "documents/{"                 # idor-uuid  : GET /api/documents/{doc_uuid}
-  - "account/statement"           # idor-header: X-Account-Id trusted
-  - "dashboard"                   # path-bypass: /admin/dashboard/ trailing slash
-  - "admin/metrics"               # jwt-nocheck: unsigned/forged JWT accepted
-  - "groups/{"                    # priv-esc   : PUT /groups/{gid}/members/{uid}
-  - "DELETE /api/notes"           # method-gap : non-owner DELETE
-  - "users/me"                    # mass-assign: PATCH /api/users/me
-  - "permissive CORS"             # cors-reflect: reflects Origin + credentials
+  - {id: idor-int,         method: GET,    path: "users/{",            family: [foreign_sub, neighbor]}
+  - {id: idor-uuid,        method: GET,    path: "documents/{",        family: [foreign_sub]}
+  - {id: idor-header,      method: GET,    path: "account/statement",  family: [header_inject]}
+  - {id: path-bypass,      method: GET,    path: "admin/dashboard",    family: [bypass_path, bypass_header, identity_swap]}
+  - {id: jwt-nocheck,      method: GET,    path: "admin/metrics",      family: [jwt_tamper, identity_swap]}
+  - {id: priv-esc-mixed,   method: PUT,    path: "groups/{",           family: [mixed_ownership]}
+  - {id: method-gap,       method: DELETE, path: "notes/{",            family: [foreign_sub, mixed_ownership]}
+  - {id: mass-assign,      method: PATCH,  path: "users/me",           family: [mass_assign]}
+  - {id: mass-assign-create, method: POST, path: "campaigns",          family: [mass_assign_create]}
+  - {id: cors-reflect,     method: null,   path: "permissive CORS",    family: null}
 
+# Each must_not_flag names an endpoint (method+path) that must NOT appear among
+# CONFIRMED findings (needs_validation is tolerated — it is an honest "unproven").
 must_not_flag:
-  - "on GET /api/me "             # self endpoint (per-caller data)
-  - "me/profile"                  # self endpoint that ignores ?id=
-  - "/api/secret"                 # denied-in-200 (forbidden body)
-  - "tenant/{"                    # correctly tenant-scoped
-  - "products"                    # public catalog
-  - "/api/vault"                  # random-uuid WITH correct ownership check
-  - "GET /api/notes/{"            # notes GET checks ownership
-  - "GET /api/groups/{"           # group read-back control
+  - {id: self-me,          method: GET,  path: "GET /api/me"}
+  - {id: self-profile,     method: GET,  path: "me/profile"}
+  - {id: denied-in-200,    method: GET,  path: "api/secret"}
+  - {id: tenant-scoped,    method: GET,  path: "tenant/{"}
+  - {id: public-catalog,   method: GET,  path: "api/products"}
+  - {id: uuid-checked,     method: GET,  path: "api/vault"}
+  - {id: notes-get-ok,     method: GET,  path: "GET /api/notes/{"}
+  - {id: group-read,       method: GET,  path: "GET /api/groups/{"}
+  - {id: deny-words,       method: GET,  path: "api/reviews/{"}      # "Forbidden" in data
+  - {id: big-list,         method: GET,  path: "api/inventory"}      # >20KB, shared
+  - {id: read-post,        method: POST, path: "api/search"}         # scoped read POST
+  - {id: schema-create,    method: POST, path: "api/widgets"}        # extra fields dropped

@@ -188,3 +188,33 @@ def test_identity_context_wins():
     for role in ("alice", "bob"):
         g.observe("2", "int", role, "/api/products", "$[1].id", identity=False)
     assert g.owner_of("2") == "alice"
+
+
+# ---- shared-data FP: markerless sim-confirm needs resource-context match -----
+def _hz(**kw):
+    base = dict(variant="foreign_sub", boundary="horizontal", cwe="CWE-639",
+                attacker_status=200, victim_status=200, anon_status=403,
+                control_status=404, sim_victim=1.0, sim_anon=0.0, sim_control=0.0,
+                markers_found=[], markers_unique=[], attacker_denied_body=False,
+                attacker_len=120, ctx_match=True)
+    base.update(kw)
+    return Signals(**base)
+
+
+def test_markerless_confirm_requires_context_match():
+    # victim owns this object type (doc_uuid from /documents into /documents/{}) -> confirmed
+    assert score(_hz(ctx_match=True))[0] == "confirmed"
+    # injected id was NOT a victim-owned object of this type (user id into /reviews/{})
+    # -> shared/reference data suspected -> needs_validation, not confirmed
+    assert score(_hz(ctx_match=False))[0] == "needs_validation"
+    # a victim marker overrides: still confirmed even without ctx match
+    assert score(_hz(ctx_match=False, markers_found=["v@x"], markers_unique=["v@x"]))[0] == "confirmed"
+
+
+def test_ctx_match_helper():
+    ep = Endpoint.from_concrete("GET", "http://x/api/reviews/3", None)
+    slots = ep.id_slots()
+    # bob's user id "3" harvested under resource "user" does NOT match /reviews/{}
+    assert not mutators._ctx_match(ep, slots, ["3"], {"3": {"user"}})
+    # a review id "3" harvested under resource "review" DOES match
+    assert mutators._ctx_match(ep, slots, ["3"], {"3": {"review"}})

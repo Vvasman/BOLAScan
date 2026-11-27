@@ -24,9 +24,9 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 HORIZONTAL_FAMILY = {"foreign_sub", "foreign_sub_body", "header_inject",
-                     "param_pollution", "mixed_ownership"}
+                     "param_pollution", "mixed_ownership", "neighbor"}
 VERTICAL_FAMILY = {"identity_swap", "jwt_tamper", "bypass_path", "bypass_verb",
-                   "mass_assign"}
+                   "bypass_header", "mass_assign", "mass_assign_create"}
 
 
 @dataclass
@@ -52,6 +52,7 @@ class Signals:
     self_status: Optional[int] = None
     self_denied: bool = False
     self_sim: float = 0.0           # similarity(variant, self)
+    ctx_match: bool = True          # injected value's resource matched the slot
 
 
 def _denied(status: Optional[int], denied_body: bool = False) -> bool:
@@ -108,6 +109,16 @@ def _score_horizontal(sig: Signals) -> tuple[str, float, str, str]:
     distinct_control = sig.control_status is not None and sig.sim_control < 0.6
     if victim_ok and sig.sim_victim >= 0.97 and distinct_control:
         anon_denied = _denied(sig.anon_status)
+        # Markerless sim match: only CONFIRM when the injected id was actually one
+        # the victim owns of THIS resource type (ctx_match). Otherwise it may be
+        # shared/reference data behind auth (same for every caller, differs from a
+        # 404 control) — real but unproven as the victim's -> needs_validation.
+        if not sig.ctx_match:
+            return "needs_validation", 0.5, sig.cwe, \
+                "attacker received the same object the victim gets and it differs from " \
+                "a bogus-id control, but the injected id was not harvested as an object " \
+                "the victim owns of this type — could be shared/reference data; confirm " \
+                "it is the victim's private data"
         return ("confirmed", 0.85 if anon_denied else 0.75, sig.cwe,
                 f"attacker response matches victim's private object "
                 f"(sim={sig.sim_victim:.2f}) and differs from bogus-id control "
@@ -125,7 +136,7 @@ def _score_vertical(sig: Signals) -> tuple[str, float, str, str]:
     has_data = sig.attacker_len > 2
 
     # jwt_tamper / bypass: legitimate path denied, escalated path grants data
-    if sig.variant in ("jwt_tamper", "bypass_path", "bypass_verb"):
+    if sig.variant in ("jwt_tamper", "bypass_path", "bypass_verb", "bypass_header"):
         if sig.self_denied and has_data and sig.self_sim < 0.9:
             cwe = "CWE-287" if sig.variant == "jwt_tamper" else "CWE-862"
             return "confirmed", 0.88, cwe, \

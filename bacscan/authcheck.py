@@ -89,7 +89,7 @@ async def _resolve_principal(ident: Identity, target: str) -> tuple[Optional[str
                     principal = f"whoami:{hash(resp.text) & 0xffffffff}"
                 ident.set_principal(str(principal))
                 return str(principal), status
-        except Exception as e:
+        except Exception:
             return None, None
     return None, status
 

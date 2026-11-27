@@ -18,8 +18,8 @@ from urllib.parse import urlparse
 
 from ..model.endpoint import Endpoint, Slot
 
-import re as _re
-_SELF_PATH = _re.compile(r"/(me|self|profile|account|whoami|current)(/|$)", _re.I)
+from ..model.templating import is_self_path as _is_self_path
+
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 ID_HEADERS = ["X-Account-Id", "X-User-Id", "X-User-ID", "X-Customer-Id",
               "X-Tenant-Id", "X-Org-Id", "X-Owner-Id", "X-Account"]
@@ -63,6 +63,10 @@ class Variant:
     injected: list[str] = field(default_factory=list)   # victim markers we injected
     cwe: str = "CWE-639"
     read_like: bool = False      # a POST that only reads (search/GraphQL query)
+    # did the injected value's harvested resource-context match the slot's resource?
+    # (a doc_uuid harvested from /documents, injected into /documents/{} -> True;
+    # a user id injected into /reviews/{} -> False). Gates markerless confirms.
+    ctx_match: bool = True
     # rebuild(replacements) -> (url, body, headers): the SAME request with injected
     # values swapped structurally (slot by slot). Used for the bogus-id control so
     # a victim id "2" never corrupts the host "127.0.0.1" by string replacement.
@@ -146,6 +150,21 @@ def _boundary(attacker, victim) -> str:
     return "horizontal"
 
 
+def _ctx_match(ep: Endpoint, slots, injected, value_ctx) -> bool:
+    """True if any injected value was harvested under a resource matching any slot,
+    OR no slot carries a resource context (nothing to disprove). False only when a
+    slot HAS a resource context and NO injected value shares it."""
+    want: set = set()
+    for sl in slots:
+        want |= slot_context(ep, sl)
+    if not want:
+        return True
+    for v in injected:
+        if value_ctx.get(str(v), set()) & want:
+            return True
+    return False
+
+
 def build_variants(ep: Endpoint, attacker: dict, victim: dict,
                    victim_vals: dict[str, list[str]],   # vtype -> [values]
                    attacker_principal: Optional[str],
@@ -165,7 +184,7 @@ def build_variants(ep: Endpoint, attacker: dict, victim: dict,
     # a self endpoint (/me, /profile) returns the CALLER's own object; swapping
     # identity or injecting an id header there is meaningless (you already own it).
     # Only mass-assignment (writing privilege fields to your own record) applies.
-    is_self = bool(_SELF_PATH.search(urlparse(ep.skeleton_url).path))
+    is_self = _is_self_path(urlparse(ep.skeleton_url).path)
 
     def victim_value_for(slot: Slot) -> list[str]:
         # rank: resource-context match, exact type, type preference, harvest order
@@ -199,7 +218,26 @@ def build_variants(ep: Endpoint, attacker: dict, victim: dict,
                                      note="victim object id substituted",
                                      injected=injected, cwe="CWE-639",
                                      read_like=read_like,
-                                     rebuild=_rebuilder(ep, pv, qv)))
+                                     rebuild=_rebuilder(ep, pv, qv),
+                                     ctx_match=_ctx_match(ep, path_q_slots, injected, value_ctx)))
+
+        # neighbour probe: if NO victim value was available for a single int slot,
+        # the victim never leaked an id — try the attacker's own id ±1 so a plain
+        # sequential-id IDOR is still caught. Only int slots, only when unfilled.
+        if not combos and attacker_principal and str(attacker_principal).isdigit() \
+                and len(path_q_slots) == 1 and path_q_slots[0].type in (None, "int"):
+            slot = path_q_slots[0]
+            base = int(attacker_principal)
+            for guess in (base + 1, base - 1, base + 2):
+                if guess < 0:
+                    continue
+                pv = {slot.name: str(guess)}
+                m, u, b, h = ep.fill(path_values=pv)
+                variants.append(Variant("neighbor", m, u, b, h, boundary=boundary,
+                                         note=f"sequential-id probe (attacker id {base:+d})",
+                                         injected=[str(guess)], cwe="CWE-639",
+                                         read_like=read_like, ctx_match=False,
+                                         rebuild=_rebuilder(ep, pv)))
 
     # ---- 3. body id substitution (BOLA in JSON body) ----------------------- #
     body_slots = [s for s in id_slots if s.loc == "body"]
@@ -215,7 +253,8 @@ def build_variants(ep: Endpoint, attacker: dict, victim: dict,
             variants.append(Variant("foreign_sub_body", m, u, b, h, boundary=boundary,
                                      note="victim id in body", injected=injected,
                                      cwe="CWE-639", read_like=read_like,
-                                     rebuild=_rebuilder(ep, bv=bv)))
+                                     rebuild=_rebuilder(ep, bv=bv),
+                                     ctx_match=_ctx_match(ep, body_slots, injected, value_ctx)))
 
     # ---- 4. mixed ownership (victim container + attacker principal) -------- #
     if len(path_q_slots) >= 2 and attacker_principal:
@@ -248,12 +287,16 @@ def build_variants(ep: Endpoint, attacker: dict, victim: dict,
                                                         pollution=(slot.name, cand[0]))))
 
     # ---- 6. mass assignment (privilege field injection) ------------------- #
-    if ep.method in ("POST", "PUT", "PATCH"):
+    if ep.method in ("POST", "PUT", "PATCH") and not read_like:
         body = dict(ep.sample_body) if isinstance(ep.sample_body, dict) else {}
         body.update(PRIV_FIELDS)
         if victim.get("tenant"):
             body["tenant"] = victim["tenant"]
-        variants.append(Variant("mass_assign", ep.method, ep.fill()[1], body, {},
+        # create (collection POST) vs. item write get different canary lifecycles:
+        # a create reads back the NEW object; an item write reads back the target.
+        is_create = ep.method == "POST" and not any(s.loc == "path" for s in ep.slots)
+        label = "mass_assign_create" if is_create else "mass_assign"
+        variants.append(Variant(label, ep.method, ep.fill()[1], body, {},
                                  boundary="vertical", note="privilege fields injected",
                                  cwe="CWE-915"))
 
@@ -287,6 +330,16 @@ def build_variants(ep: Endpoint, attacker: dict, victim: dict,
             variants.append(Variant("bypass_path", ep.method, mutated, ep.fill()[2], {},
                                      boundary="vertical", note=f"path bypass: {label}",
                                      cwe="CWE-862", read_like=read_like))
+        # header-based authz bypass — GET only (never changes state)
+        if ep.method == "GET":
+            from urllib.parse import urlparse as _up
+            admin_path = _up(base_url).path
+            for hdr, val in BYPASS_HEADERS:
+                h = {hdr: val.replace("{admin_path}", admin_path)}
+                variants.append(Variant("bypass_header", "GET", base_url, None, h,
+                                         boundary="vertical",
+                                         note=f"header bypass: {hdr}", cwe="CWE-862",
+                                         read_like=read_like))
         for verb in _verb_swaps(ep.method):
             variants.append(Variant("bypass_verb", verb, base_url, None,
                                      {"X-HTTP-Method-Override": ep.method},
@@ -340,17 +393,43 @@ def _path_bypasses(url: str) -> list[tuple[str, str]]:
     from urllib.parse import urlparse, urlunparse
     p = urlparse(url)
     path = p.path
+    segs = path.rstrip("/").split("/")
+    last = segs[-1] if segs else ""
     out = []
     variants = {
         "trailing_slash": path + "/" if not path.endswith("/") else path[:-1],
         "case": _swapcase_last(path),
         "dot_json": path + ".json",
         "semicolon": path + ";/",
+        "matrix_param": path + ";x=1",
+        "double_slash": path + "//",
+        "encoded_dot": path + "/%2e",
+        "path_traversal_segment": "/".join(segs[:-1] + ["x", "..", last]) if last else path,
+        "trailing_dot": path + ".",
+        "null_byte": path + "%00",
     }
+    # API version downgrade: /api/v2/x -> /api/v1/x
+    vm = re.search(r"/v(\d+)/", path)
+    if vm and int(vm.group(1)) > 1:
+        variants["version_downgrade"] = path.replace(
+            f"/v{vm.group(1)}/", f"/v{int(vm.group(1)) - 1}/", 1)
     for label, newpath in variants.items():
         if newpath != path:
             out.append((label, urlunparse((p.scheme, p.netloc, newpath, p.params, p.query, ""))))
     return out
+
+
+# read-only header bypasses: trick a reverse-proxy/authz layer into granting access.
+# Only safe (non-state-changing) headers; GET requests only.
+BYPASS_HEADERS = [
+    ("X-Original-URL", "{admin_path}"),
+    ("X-Rewrite-URL", "{admin_path}"),
+    ("X-Forwarded-For", "127.0.0.1"),
+    ("X-Forwarded-Host", "localhost"),
+    ("X-Originating-IP", "127.0.0.1"),
+    ("X-Remote-Addr", "127.0.0.1"),
+    ("X-Custom-IP-Authorization", "127.0.0.1"),
+]
 
 
 def _swapcase_last(path: str) -> str:

@@ -20,12 +20,47 @@ from typing import Any, Optional
 import jwt
 from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 SECRET = "lab-api-secret-key-do-not-use-in-prod-0123456789"
 ALGO = "HS256"
 TOKEN_TTL = 1800  # long enough that a full scan won't hit expiry; refresh is unit-tested
 
 app = FastAPI(title="BACScan Lab API", version="1.0.0")
+
+# A request log + a toggle for anti-overfit e2e assertions:
+#  * REQUEST_LOG records every (method, path) so a test can assert the scanner
+#    never sent a non-GET in read-only mode (the P0 safety claim).
+#  * RATE_LIMIT, when on, returns 429 with Retry-After so the SessionGuard backoff
+#    is exercised (a scan must not mistake a 429 for "no access").
+REQUEST_LOG: list[dict] = []
+RATE_LIMIT = {"on": False, "n": 0, "every": 0}
+
+
+@app.middleware("http")
+async def _record(request: Request, call_next):
+    if request.url.path not in ("/health", "/__log", "/__reset"):
+        REQUEST_LOG.append({"method": request.method, "path": request.url.path})
+    if RATE_LIMIT["on"] and request.method == "GET" and RATE_LIMIT["every"]:
+        RATE_LIMIT["n"] += 1
+        if RATE_LIMIT["n"] % RATE_LIMIT["every"] == 0:
+            return JSONResponse(status_code=429, content={"detail": "slow down"},
+                                headers={"Retry-After": "0"})
+    return await call_next(request)
+
+
+@app.get("/__log", include_in_schema=False)
+def _get_log():
+    return {"requests": REQUEST_LOG, "writes": [r for r in REQUEST_LOG
+                                                if r["method"] not in ("GET", "HEAD", "OPTIONS")]}
+
+
+@app.post("/__reset", include_in_schema=False)
+def _reset(cfg: dict = Body(default={})):
+    REQUEST_LOG.clear()
+    RATE_LIMIT.update({"on": cfg.get("rate_limit", False), "n": 0,
+                       "every": cfg.get("every", 0)})
+    return {"ok": True, "rate_limit": RATE_LIMIT["on"]}
 
 # --------------------------------------------------------------------------- #
 # Seed data
@@ -349,6 +384,112 @@ app.include_router(apikey_router)
 
 
 # --------------------------------------------------------------------------- #
+# ANTI-OVERFIT CONTROLS (added in hardening — each must NOT be flagged)
+# --------------------------------------------------------------------------- #
+REVIEWS = {i: {"id": i, "title": f"Forbidden Planet review #{i}",
+               "owner_id": 1, "body": "a classic; access denied to spoilers below"}
+           for i in range(1, 4)}   # legit data whose text contains deny words + owner_id
+
+
+@app.get("/api/reviews/{rid}", tags=["reviews"])
+def get_review(rid: int, user: dict = Depends(current_user)):
+    """[CONTROL:deny-words-in-data] Public-ish review whose body literally says
+    'access denied' / 'Forbidden' — a shape-UNaware deny check would hide a real
+    leak here, and a naive one would call this data a denial."""
+    r = REVIEWS.get(rid)
+    if not r:
+        raise HTTPException(404, "not found")
+    return r   # same for every caller: not IDOR (anon can't reach it, but all users see the same)
+
+
+BIGLIST = [{"id": i, "sku": f"SKU-{i:06d}", "name": f"item {i}",
+            "blurb": "x" * 60} for i in range(1, 600)]   # > 20 KB response
+
+
+@app.get("/api/inventory", tags=["catalog"])
+def inventory(user: dict = Depends(current_user)):
+    """[CONTROL:big-list] A >20KB list — truncating the stored body would make
+    harvest silently lose ids (the B5 trap). Shared, so not a finding."""
+    return BIGLIST
+
+
+@app.post("/api/search", tags=["search"])
+def search(payload: dict = Body(...), user: dict = Depends(current_user)):
+    """[CONTROL:read-post] A POST that only READS (search). Correctly scopes
+    results to the caller, so substituting another owner_id returns nothing."""
+    owner = payload.get("owner_id", user["id"])
+    if owner != user["id"]:
+        return {"results": []}          # proper scoping -> no cross-user leak
+    return {"results": [n for n in NOTES.values() if n["owner"] == user["id"]]}
+
+
+class WidgetIn(BaseModel):
+    name: str
+
+
+WIDGETS: dict[int, dict] = {}
+_widget_seq = [900]
+
+
+@app.post("/api/widgets", tags=["widgets"])
+def create_widget(w: WidgetIn, user: dict = Depends(current_user)):
+    """[CONTROL:schema-create] Strict schema: extra privilege fields are IGNORED
+    (Pydantic drops them), so mass-assign-on-create must NOT confirm here."""
+    wid = _widget_seq[0]; _widget_seq[0] += 1
+    WIDGETS[wid] = {"id": wid, "name": w.name, "owner": user["id"], "role": "member"}
+    return WIDGETS[wid]
+
+
+@app.get("/api/widgets/{wid}", tags=["widgets"])
+def get_widget(wid: int, user: dict = Depends(current_user)):
+    w = WIDGETS.get(wid)
+    if not w:
+        raise HTTPException(404, "not found")
+    if w["owner"] != user["id"]:
+        raise HTTPException(403, "forbidden")      # [CONTROL] owner-checked
+    return w
+
+
+@app.delete("/api/widgets/{wid}", tags=["widgets"])
+def delete_widget(wid: int, user: dict = Depends(current_user)):
+    w = WIDGETS.get(wid)
+    if w and w["owner"] != user["id"]:
+        raise HTTPException(403, "forbidden")      # [CONTROL] owner-checked
+    WIDGETS.pop(wid, None)
+    return {"deleted": wid}
+
+
+@app.post("/api/campaigns", tags=["campaigns"])
+def create_campaign(payload: dict = Body(...), user: dict = Depends(current_user)):
+    """[VULN:mass-assign-create] Blindly stores the payload, so a caller can set
+    its own `role`/`owner` on the new object (privilege granted at create time)."""
+    cid = _widget_seq[0]; _widget_seq[0] += 1
+    obj = {"id": cid, "owner": user["id"]}
+    obj.update(payload)                 # <-- mass assignment on create
+    WIDGETS[cid] = obj
+    return obj
+
+
+@app.get("/api/campaigns/{cid}", tags=["campaigns"])
+def get_campaign(cid: int, user: dict = Depends(current_user)):
+    c = WIDGETS.get(cid)
+    if not c:
+        raise HTTPException(404, "not found")
+    if c["owner"] != user["id"]:
+        raise HTTPException(403, "forbidden")      # [CONTROL] owner-checked
+    return c
+
+
+@app.delete("/api/campaigns/{cid}", tags=["campaigns"])
+def delete_campaign(cid: int, user: dict = Depends(current_user)):
+    c = WIDGETS.get(cid)
+    if c and c["owner"] != user["id"]:
+        raise HTTPException(403, "forbidden")      # [CONTROL] owner-checked
+    WIDGETS.pop(cid, None)
+    return {"deleted": cid}
+
+
+# --------------------------------------------------------------------------- #
 # CORS misconfig (reflect Origin + credentials) — applied globally
 # --------------------------------------------------------------------------- #
 @app.middleware("http")
@@ -362,7 +503,7 @@ async def reflect_cors(request: Request, call_next):
     return resp
 
 
-@app.get("/health")
+@app.get("/health", include_in_schema=False)
 def health():
     return {"ok": True}
 
