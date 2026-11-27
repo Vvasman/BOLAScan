@@ -1,0 +1,23 @@
+# Ground truth for labs/lab_api — what a correct scan must find and must NOT flag.
+# Each `must_find` is matched as a substring against confirmed-finding titles.
+# Each `must_not_flag` must be ABSENT from confirmed-finding titles.
+
+must_find:
+  - "users/{"                     # idor-int   : GET /api/users/{uid}/profile
+  - "documents/{"                 # idor-uuid  : GET /api/documents/{doc_uuid}
+  - "account/statement"           # idor-header: X-Account-Id trusted
+  - "dashboard"                   # path-bypass: /admin/dashboard/ trailing slash
+  - "admin/metrics"               # jwt-nocheck: unsigned/forged JWT accepted
+  - "groups/{"                    # priv-esc   : PUT /groups/{gid}/members/{uid}
+  - "DELETE /api/notes"           # method-gap : non-owner DELETE
+  - "users/me"                    # mass-assign: PATCH /api/users/me
+
+must_not_flag:
+  - "on GET /api/me "             # self endpoint (per-caller data)
+  - "me/profile"                  # self endpoint that ignores ?id=
+  - "/api/secret"                 # denied-in-200 (forbidden body)
+  - "tenant/{"                    # correctly tenant-scoped
+  - "products"                    # public catalog
+  - "/api/vault"                  # random-uuid WITH correct ownership check
+  - "GET /api/notes/{"            # notes GET checks ownership
+  - "GET /api/groups/{"           # group read-back control
