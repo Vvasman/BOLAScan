@@ -1,7 +1,7 @@
 target: http://127.0.0.1:8000
 scope:
   origins: [http://127.0.0.1:8000]
-rate: { rps: 20, concurrency: 6 }
+rate: { rps: 50, concurrency: 10 }
 roles:
   - name: admin
     level: 100

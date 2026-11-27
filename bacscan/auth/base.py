@@ -152,6 +152,23 @@ class Identity:
                 resp = await self._raw_send(prepared)
         return resp
 
+    async def send_variant(self, req: Request, extra_headers: dict[str, str] = None,
+                           token_transform=None) -> Response:
+        """Send with this identity's auth, then optional header overrides and a
+        JWT token transform (for tamper probes). No relogin retry (tamper intent)."""
+        await self.ensure_ready()
+        prepared = self.prepare(req)
+        if extra_headers:
+            prepared.headers.update(extra_headers)
+        if token_transform is not None:
+            auth = prepared.headers.get("Authorization", "")
+            if auth.lower().startswith("bearer "):
+                tok = auth.split(" ", 1)[1]
+                new = token_transform(tok)
+                if new:
+                    prepared.headers["Authorization"] = f"Bearer {new}"
+        return await self._raw_send(prepared)
+
     async def _raw_send(self, req: Request) -> Response:
         import time
         params = self.provider.query_params() or None

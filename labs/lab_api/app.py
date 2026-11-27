@@ -23,7 +23,7 @@ from fastapi.responses import JSONResponse
 
 SECRET = "lab-api-secret-key-do-not-use-in-prod-0123456789"
 ALGO = "HS256"
-TOKEN_TTL = 60
+TOKEN_TTL = 1800  # long enough that a full scan won't hit expiry; refresh is unit-tested
 
 app = FastAPI(title="BACScan Lab API", version="1.0.0")
 

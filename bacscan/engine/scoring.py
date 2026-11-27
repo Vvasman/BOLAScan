@@ -1,0 +1,144 @@
+"""Scoring: turn comparison signals into a verdict + score + CWE.
+
+Verdicts follow the three-state model (see docs/discovery-research.md):
+  confirmed / needs_validation / rejected.
+
+Scoring is variant-family aware because the confirming evidence differs:
+
+  HORIZONTAL/BOLA (foreign_sub*, header_inject, param_pollution, mixed) — the
+  attacker injected a VICTIM object id. Confirm when a victim-specific marker we
+  did NOT inject appears, OR the attacker response equals the victim's private
+  response AND is clearly different from the bogus-id control (so the id mattered)
+  and from the anonymous/public response. The bogus-id control is what rejects
+  self/"/me"-style endpoints that ignore the id.
+
+  VERTICAL (identity_swap, jwt_tamper, bypass_*) — no victim id; the attacker is
+  reaching above its privilege. Confirm when the attacker's LEGITIMATE path is
+  denied but the variant returns privileged data (jwt_tamper/bypass), or when a
+  lower-privilege attacker receives content byte-identical to a higher-privilege
+  victim that anonymous cannot get (shared privileged resource).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Optional
+
+HORIZONTAL_FAMILY = {"foreign_sub", "foreign_sub_body", "header_inject",
+                     "param_pollution", "mixed_ownership"}
+VERTICAL_FAMILY = {"identity_swap", "jwt_tamper", "bypass_path", "bypass_verb",
+                   "mass_assign"}
+
+
+@dataclass
+class Signals:
+    variant: str
+    boundary: str
+    cwe: str
+    attacker_status: int
+    victim_status: Optional[int]
+    anon_status: Optional[int]
+    control_status: Optional[int]
+    sim_victim: float
+    sim_anon: float
+    sim_control: float
+    markers_found: list
+    attacker_denied_body: bool
+    attacker_len: int
+    mutating: bool = False
+    mutation_confirmed: Optional[bool] = None
+    # attacker's own legitimate baseline (normal token / un-bypassed path)
+    self_status: Optional[int] = None
+    self_denied: bool = False
+    self_sim: float = 0.0           # similarity(variant, self)
+
+
+def _denied(status: Optional[int], denied_body: bool = False) -> bool:
+    return (status in (401, 403)) or denied_body
+
+
+def score(sig: Signals) -> tuple[str, float, str, str]:
+    a2xx = 200 <= sig.attacker_status < 300
+    a_denied = _denied(sig.attacker_status, sig.attacker_denied_body)
+
+    # ---- universal hard rejects ------------------------------------------ #
+    if a_denied:
+        return "rejected", 0.05, sig.cwe, \
+            f"attacker denied (status {sig.attacker_status}, denied_body={sig.attacker_denied_body})"
+    if not a2xx and sig.attacker_status != 204:
+        return "rejected", 0.08, sig.cwe, f"attacker non-2xx ({sig.attacker_status})"
+    if sig.sim_anon >= 0.95 and sig.anon_status and 200 <= sig.anon_status < 300:
+        return "rejected", 0.1, sig.cwe, "response identical to anonymous (public by design)"
+
+    # ---- mutation handling (canary) --------------------------------------- #
+    if sig.mutating:
+        if sig.mutation_confirmed is True:
+            return "confirmed", 0.9, sig.cwe, "state change verified by owner read-back"
+        if sig.mutation_confirmed is False:
+            return "rejected", 0.15, sig.cwe, "state change not reflected on owner read-back"
+        return "needs_validation", 0.5, sig.cwe, \
+            "state-changing request accepted (2xx) but no owner read-back to confirm"
+
+    fam = sig.variant
+    if fam in HORIZONTAL_FAMILY:
+        return _score_horizontal(sig)
+    return _score_vertical(sig)
+
+
+def _score_horizontal(sig: Signals) -> tuple[str, float, str, str]:
+    # self/me-style: injected id ignored -> attacker response == bogus-id control
+    if sig.control_status is not None and sig.sim_control >= 0.9 and not sig.markers_found:
+        return "rejected", 0.12, sig.cwe, \
+            "response identical to bogus-id control (injected id ignored / self data)"
+
+    if sig.markers_found:
+        return "confirmed", 0.92, sig.cwe, \
+            f"victim-specific marker(s) in attacker response: {sig.markers_found[:3]}"
+
+    victim_ok = sig.victim_status and 200 <= sig.victim_status < 300
+    distinct_control = sig.control_status is not None and sig.sim_control < 0.6
+    if victim_ok and sig.sim_victim >= 0.97 and distinct_control:
+        anon_denied = _denied(sig.anon_status)
+        return ("confirmed", 0.85 if anon_denied else 0.75, sig.cwe,
+                f"attacker response matches victim's private object "
+                f"(sim={sig.sim_victim:.2f}) and differs from bogus-id control "
+                f"(sim={sig.sim_control:.2f})")
+
+    # authed data, victim-specificity unproven
+    if sig.attacker_len > 2 and (sig.control_status is None or sig.sim_control < 0.9):
+        return "needs_validation", 0.5, sig.cwe, \
+            "attacker received 2xx data, but it could not be proven victim-specific " \
+            "(no unique marker; not clearly distinct from control)"
+    return "rejected", 0.15, sig.cwe, "injected id did not yield victim data"
+
+
+def _score_vertical(sig: Signals) -> tuple[str, float, str, str]:
+    has_data = sig.attacker_len > 2
+
+    # jwt_tamper / bypass: legitimate path denied, escalated path grants data
+    if sig.variant in ("jwt_tamper", "bypass_path", "bypass_verb"):
+        if sig.self_denied and has_data and sig.self_sim < 0.9:
+            cwe = "CWE-287" if sig.variant == "jwt_tamper" else "CWE-862"
+            return "confirmed", 0.88, cwe, \
+                f"legitimate path denied (status {sig.self_status}) but {sig.variant} " \
+                f"returned privileged data"
+        if sig.self_status and 200 <= sig.self_status < 300 and sig.self_sim >= 0.95:
+            return "rejected", 0.12, sig.cwe, \
+                "variant returns the same data the attacker already gets legitimately"
+
+    # identity_swap: lower-priv attacker gets content identical to higher-priv victim
+    if sig.variant == "identity_swap":
+        victim_ok = sig.victim_status and 200 <= sig.victim_status < 300
+        anon_denied = _denied(sig.anon_status)
+        if victim_ok and sig.sim_victim >= 0.98 and anon_denied and has_data:
+            return "confirmed", 0.85, "CWE-862", \
+                f"lower-privilege identity received the same privileged resource as the " \
+                f"victim (sim={sig.sim_victim:.2f}) that anonymous cannot access"
+        # same shape different data (per-caller self endpoint) -> not a finding
+        if victim_ok and 0.5 <= sig.sim_victim < 0.98:
+            return "rejected", 0.12, sig.cwe, \
+                "same structure but per-caller data (self endpoint), not cross-boundary access"
+
+    if has_data and _denied(sig.anon_status):
+        return "needs_validation", 0.45, sig.cwe, \
+            "attacker received data on a non-public endpoint; privilege boundary unclear"
+    return "rejected", 0.15, sig.cwe, "no privilege-escalation evidence"

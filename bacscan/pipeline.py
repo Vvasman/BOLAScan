@@ -16,6 +16,7 @@ from .auth.base import Identity, Request
 from .auth.factory import build_identity
 from .config import ScanConfig
 from .discovery import har_import, import_sources, openapi, static_js
+from .model.endpoint import Endpoint
 from .model.templating import extract_params, id_param_slots
 from .scope import RateLimiter, Scope
 from .store import Store
@@ -56,9 +57,19 @@ async def _send_and_record(store: Store, scope: Scope, limiter: RateLimiter,
 
 def _register_endpoint(store: Store, method: str, url: str, body: Any,
                        role: str, source: str, resp_body: str = "") -> int:
-    template, params = extract_params(method, url, body)
-    return store.upsert_endpoint(method, template, params, [role] if role else [],
-                                 url, resp_body, source)
+    ep = Endpoint.from_concrete(method, url, body, source)
+    r = ep.to_row()
+    return store.upsert_endpoint(r["method"], r["template"], r["params"],
+                                 [role] if role else [], r["sample_url"],
+                                 resp_body or (json.dumps(body) if body else ""), source)
+
+
+def _register_endpoint_obj(store: Store, ep: "Endpoint", role: str) -> int:
+    r = ep.to_row()
+    body_s = json.dumps(r["sample_body"]) if r["sample_body"] is not None else ""
+    return store.upsert_endpoint(r["method"], r["template"], r["params"],
+                                 [role] if role else [], r["sample_url"],
+                                 body_s, ep.source)
 
 
 async def _gather_surface(cfg: ScanConfig, probe_ident: Identity) -> list[dict[str, Any]]:
@@ -79,7 +90,8 @@ async def _gather_surface(cfg: ScanConfig, probe_ident: Identity) -> list[dict[s
             surface.append({"method": ep["method"], "url": url,
                             "concrete": None if has_unfilled else concrete,
                             "body": None, "source": "openapi",
-                            "template_only": has_unfilled})
+                            "template_only": has_unfilled,
+                            "endpoint": Endpoint.from_openapi(ep["method"], url, ep["params"])})
 
     # imports (ReconSpider/katana/gau/... ) + HAR + Postman
     for f in cfg.discovery.import_files:
@@ -174,10 +186,12 @@ async def run_discover(cfg: ScanConfig) -> str:
         get_targets = []
         seen = set()
         for s in surface:
-            # always register the template
-            tmpl_url = s["concrete"] or s["url"]
-            _register_endpoint(store, s["method"], tmpl_url, s.get("body"),
-                               "", s["source"])
+            # always register the template (prefer typed Endpoint from openapi)
+            if s.get("endpoint") is not None:
+                _register_endpoint_obj(store, s["endpoint"], "")
+            else:
+                tmpl_url = s["concrete"] or s["url"]
+                _register_endpoint(store, s["method"], tmpl_url, s.get("body"), "", s["source"])
             if s["method"] == "GET" and s.get("concrete") and not s["template_only"]:
                 key = s["concrete"]
                 if key not in seen:
@@ -191,8 +205,8 @@ async def run_discover(cfg: ScanConfig) -> str:
                                              "GET", s["concrete"], s.get("body"),
                                              s["source"])
                 if res:
-                    body = _parse_body(res["body"], res["content_type"])
-                    _register_endpoint(store, "GET", s["concrete"], body,
+                    # request body is s["body"] (None for GET); response goes to resp_body
+                    _register_endpoint(store, "GET", s["concrete"], s.get("body"),
                                        role.name, s["source"], res["body"])
     finally:
         await asyncio.gather(*(i.aclose() for i in idents.values()))

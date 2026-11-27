@@ -38,7 +38,7 @@ by using dynamic harvested values, not blind token-swap replay.
 - [x] 3. discovery/ (openapi, har_import, static_js, import_sources[ReconSpider/katana/gau/...], browser_crawler). graphql pending.
 - [x] 4. model/ templating + values (identity-context ownership) + harvest. Solves int-id-vs-product-id collision via anon-public-context.
 - [ ] 5. engine/ mutators, replay, diff, scoring (no mutations yet)
-- [ ] 6. canary mutations, bypass set, jwt tamper, CORS
+- [~] 6. bypass set + jwt tamper DONE (confirmed on lab). canary mutations + CORS + graphql PENDING.
 - [ ] 7. report/ + SKILL.md + grading-rubric.md + install.sh
 - [ ] 8. e2e tuning loop (Juice Shop + custom labs); recall/precision targets
 
@@ -53,6 +53,9 @@ bacscan run -c scan.yaml --allow-mutations
 ## Feature requests from user (in-flight)
 - Import pre-mapped surface from ReconSpider/katana/etc. — DONE (discovery/import_sources.py, config.discovery.import_files).
 - **BloodHound-style attack-path graph viz** — PLANNED for Phase 7 reporting: `bacscan graph` emits a self-contained interactive HTML (force-directed: identities -> endpoints -> victim objects; edges colored by verdict). Build after findings exist.
+
+## Perf notes
+- Request volume gated: bypass/jwt_tamper only when attacker base-denied; header_inject only when no path/query id-slot; confirmed fingerprints skipped across pairs. Lab test ~49s at rps=50. Watch this on Juice Shop (much bigger surface) — may need per-endpoint variant caps.
 
 ## Open questions / notes for future me
 - pyjwt here is 2.15; alg:none tamper probes must craft tokens manually (pyjwt blocks 'none' by default).

@@ -104,6 +104,23 @@ CREATE TABLE IF NOT EXISTS findings (
 """
 
 
+def _merge_slots(a: list[dict], b: list[dict]) -> list[dict]:
+    """Union slot descriptors by (loc, name, json_path); prefer typed/exampled."""
+    out: dict[tuple, dict] = {}
+    for s in list(a) + list(b):
+        key = (s.get("loc"), s.get("name"), s.get("json_path"))
+        cur = out.get(key)
+        if cur is None:
+            out[key] = dict(s)
+        else:
+            if not cur.get("type") and s.get("type"):
+                cur["type"] = s["type"]
+            if not cur.get("example") and s.get("example"):
+                cur["example"] = s["example"]
+            cur["id_like"] = cur.get("id_like") or s.get("id_like")
+    return list(out.values())
+
+
 def _redact(headers: dict[str, str]) -> dict[str, str]:
     out = {}
     sens = ("authorization", "cookie", "x-api-key", "x-auth-token", "x-xsrf-token")
@@ -177,14 +194,17 @@ class Store:
     def upsert_endpoint(self, method, template, params, seen_by_roles,
                         sample_url, sample_body, source) -> int:
         existing = self.db.execute(
-            "SELECT id, seen_by_roles FROM endpoints WHERE method=? AND template=?",
+            "SELECT id, seen_by_roles, params, sample_body FROM endpoints WHERE method=? AND template=?",
             (method, template),
         ).fetchone()
         if existing:
             roles = set(json.loads(existing["seen_by_roles"] or "[]")) | set(seen_by_roles)
+            merged = _merge_slots(json.loads(existing["params"] or "[]"), params)
+            # keep a non-empty sample body if we have one
+            new_body = (sample_body or "")[:20000] or existing["sample_body"]
             self.db.execute(
-                "UPDATE endpoints SET seen_by_roles=? WHERE id=?",
-                (json.dumps(sorted(roles)), existing["id"]),
+                "UPDATE endpoints SET seen_by_roles=?, params=?, sample_body=? WHERE id=?",
+                (json.dumps(sorted(roles)), json.dumps(merged), new_body, existing["id"]),
             )
             self.db.commit()
             return existing["id"]
@@ -199,6 +219,11 @@ class Store:
 
     def endpoints(self) -> list[sqlite3.Row]:
         return self.db.execute("SELECT * FROM endpoints").fetchall()
+
+    def load_endpoints(self):
+        """Return Endpoint objects reconstructed from rows."""
+        from .model.endpoint import Endpoint
+        return [Endpoint.from_row(r) for r in self.endpoints()]
 
     # values (ValueGraph) --------------------------------------------------- #
     def add_value(self, value, vtype, owner_role, source_endpoint, json_path, weight=1.0):

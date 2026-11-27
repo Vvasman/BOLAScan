@@ -88,6 +88,17 @@ def report(config: str = typer.Option(None, "-c", "--config"),
     console.print(out)
 
 
+@app.command("graph")
+def graph(output: str = typer.Option("bolascan-graph.html", "-o", "--output"),
+          min_score: float = typer.Option(0.3, "--min-score")):
+    """Emit a BloodHound-style interactive attack-path graph (HTML)."""
+    from .report.graph import render_graph_html
+    html = render_graph_html(min_score)
+    with open(output, "w") as fh:
+        fh.write(html)
+    console.print(f"[green]attack-path graph written[/green] → {output}")
+
+
 @app.command("run")
 def run(config: str = typer.Option(..., "-c", "--config"),
         allow_mutations: bool = typer.Option(False, "--allow-mutations")):
