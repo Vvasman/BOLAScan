@@ -1,0 +1,24 @@
+target: http://127.0.0.1:8000
+scope:
+  origins: [http://127.0.0.1:8000]
+rate: { rps: 20, concurrency: 6 }
+roles:
+  - name: admin
+    level: 100
+    tenant: t1
+    auth: { type: login_flow, kind: json, url: /api/login,
+            payload: { username: admin, password: admin-pw }, token_json_path: token }
+  - name: alice
+    level: 10
+    tenant: t1
+    auth: { type: login_flow, kind: json, url: /api/login,
+            payload: { username: alice, password: alice-pw }, token_json_path: token }
+  - name: bob
+    level: 10
+    tenant: t2
+    auth: { type: login_flow, kind: json, url: /api/login,
+            payload: { username: bob, password: bob-pw }, token_json_path: token }
+  - name: anon
+    level: 0
+discovery:
+  use_browser: false
