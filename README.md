@@ -19,6 +19,19 @@ verifier** that grades each candidate `confirmed` / `needs_validation` / `reject
 
 See `PROGRESS.md` for build status and `docs/` for the auth & validation research.
 
+## See it in action
+
+A read-only pass against the local lab — `auth-check`, a full `run`, and the graded report
+with concrete boundary-and-result evidence and a per-role repro curl:
+
+![Example run: auth-check, run, and graded report](docs/img/example-run.png)
+
+Every run also emits a **BloodHound-style attack-path graph** (`bacscan graph -o paths.html`) —
+identities → endpoints → the victim they expose, edges coloured by verdict
+(**red = confirmed, amber = needs-validation**) and labelled by attack family:
+
+![Attack-path graph](docs/img/attack-graph.png)
+
 ## Quick start
 ```bash
 ./install.sh                             # venv + deps + chromium + skill symlink
