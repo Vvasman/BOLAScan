@@ -56,16 +56,49 @@ a **coverage ledger**, each identity's request outcomes are tallied, and the rep
 **Coverage** section plus a `SCAN DEGRADED` banner if a session was lost mid-scan — so "0 findings"
 can never be confused with "tested nothing".
 
-## Validated against
-- **Custom lab** (`labs/lab_api`, FastAPI): every planted vuln confirmed with the right class and
-  no negative control confirmed — matched **structurally** (method + template + variant family),
-  not by title substring — enforced by `tests/e2e`. The lab includes anti-overfit traps (a 429
-  throttle, a >20 KB list, legit data containing the word "Forbidden", a strict-schema create, a
-  read-only search POST) and the suite also asserts **zero state-changing requests are sent in
-  read-only mode** and that all mutations are restored after a `--allow-mutations` run.
-- **OWASP Juice Shop**: finds the Basket IDOR (`/rest/basket/{id}`), user/feedback/basket-item
-  IDORs, and unprotected listings, on a read-only pass. The e2e seeds a few known paths; run it
-  once with `seed_paths` removed to measure discovery honestly.
+## Testing & results
+
+Validated against a custom lab and a local OWASP Juice Shop.
+
+**Custom lab** (`labs/lab_api`, FastAPI — 34 endpoints, 4 roles incl. anonymous). A
+controlled target with planted vulns *and* negative controls, plus deliberate anti-overfit
+traps: a 429 throttle, a >20 KB list body, legitimate data containing the word "Forbidden",
+a strict-schema create, and a read-only search POST. The `tests/e2e` suite matches findings
+**structurally** (method + template + variant family), not by title substring — every
+planted vuln confirmed, no negative control confirmed. The same suite asserts **zero
+state-changing requests are sent in read-only mode** and that every mutation is restored
+after an `--allow-mutations` run. Bundled suite: **58 unit tests** (auth/refresh, crawler,
+scoring, mutators, canary, session-guard, scope, harvest) + **6 e2e** (5 lab, 1 Juice Shop).
+
+**OWASP Juice Shop** (local, read-only pass, 3 roles). From 47 discovered endpoints the
+engine raised **26 cross-boundary candidates → 8 confirmed, 18 `needs_validation`**. The 8
+confirmed are genuine horizontal BOLA/IDOR: the canonical Basket IDOR
+(`GET /rest/basket/{id}`), the user IDOR (`GET /api/Users`, `GET /api/Users/{id}`),
+`GET /api/Feedbacks/{id}`, `GET /api/BasketItems/{id}`, and an `authentication-details`
+leak. The other 18 stay `needs_validation` rather than asserted — a markerless match it
+can't prove is victim-specific is never promoted to `confirmed`. The e2e currently seeds a
+few known paths, so it doesn't yet measure discovery; run it with `seed_paths` removed to
+see true crawl recall.
+
+## Honest limitations
+
+- **`needs_validation` is doing real work.** The grading is deliberately conservative: real
+  issues often land in `needs_validation` for a human (or the companion verifier skill) to
+  confirm. The `confirmed` list alone understates what's there.
+- **Mutation runs can contaminate the target.** An interrupted `--allow-mutations` run can
+  leave state changed (e.g. a role elevated) before restore completes. `bacscan cleanup`
+  replays the undo journal, but a hard-killed process can't journal its last write — re-seed
+  staging after any interrupted mutation run.
+- **Mid-scan token refresh is verified against a local rotating-token server**, not yet
+  against a live app. Short-lived-token targets can still lose a session mid-scan; the run
+  is flagged `SCAN DEGRADED` when that happens.
+- **No browser-based login yet** — SPAs that require a real browser login flow aren't
+  authenticated, so that surface goes untested.
+- **Crawler blind spots:** shadow DOM, canvas-rendered UIs, and drag-and-drop aren't
+  exercised; GraphQL support is limited.
+- **"0 findings" ≠ secure.** Discovery recall is bounded by what the crawl/import sees — the
+  coverage ledger and `SCAN DEGRADED` banner exist so an empty result isn't mistaken for a
+  clean bill of health.
 
 ## Key design choices
 - **Identity isolation** — a captured request is stripped of ALL auth before the next identity's
@@ -78,5 +111,7 @@ can never be confused with "tested nothing".
   crawler records state-changing requests without firing them. Writes use canary objects with an
   owner read-back; a scope gate blocks out-of-origin and destructive paths. An interrupted
   mutation run is undone with `bacscan cleanup`.
-- **Sessions stay live** — `test` re-authenticates on token expiry and backs off on HTTP 429, so a
-  dead session or a throttle can't silently turn real findings into "rejected".
+- **Sessions try to stay live** — `test` attempts re-authentication on token expiry and backs off
+  on HTTP 429, so a dead session or a throttle is less likely to silently turn real findings into
+  "rejected". This refresh path is verified against a local rotating-token server but not yet
+  confirmed against a live app; a run that loses a session is flagged `SCAN DEGRADED`.
