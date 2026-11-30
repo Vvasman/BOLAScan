@@ -26,11 +26,24 @@ with concrete boundary-and-result evidence and a per-role repro curl:
 
 ![Example run: auth-check, run, and graded report](docs/img/example-run.png)
 
-Every run also emits a **BloodHound-style attack-path graph** (`bacscan graph -o paths.html`) —
-identities → endpoints → the victim they expose, edges coloured by verdict
-(**red = confirmed, amber = needs-validation**) and labelled by attack family:
+Every run also emits an **interactive, BloodHound-style attack-path graph**
+(`bacscan graph -o paths.html`) — identities → endpoints → the victim they expose, edges
+coloured by verdict (**red = confirmed, amber = needs-validation**). Each IDOR reads as one
+`attacker → endpoint → victim` path, and back-and-forth access collapses into a single
+bidirectional line:
 
-![Attack-path graph](docs/img/attack-graph.png)
+![Attack-path graph overview](docs/img/attack-graph.png)
+
+Drag nodes to rearrange, switch between a layered and a force layout, toggle *confirmed-only*,
+and **click any node to isolate just its attack paths** and read the evidence (attack family,
+CWE, and the concrete observed result) — here the `/api/documents/{}` IDOR, confirmed because
+the attacker's response matches the victim's private object (sim=1.00) and differs from the
+bogus-id control (sim=0.18):
+
+![Isolating one finding's paths with evidence](docs/img/attack-graph-focus.png)
+
+A rendered sample is checked in at [`docs/attack-paths.example.html`](docs/attack-paths.example.html)
+(open it in a browser — it's self-contained bar a CDN script for the graph library).
 
 ## Quick start
 ```bash
