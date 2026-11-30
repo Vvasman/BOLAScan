@@ -15,6 +15,11 @@ FETCH_RE = re.compile(r"""(?:fetch|axios\.\w+|\$http\.\w+|\.(?:get|post|put|patc
 # Angular/React route tables
 ROUTE_RE = re.compile(r"""path\s*:\s*['"`]([^'"`]+)['"`]""")
 
+NAV_RE = re.compile(r"""(?:\b(?:to|href)\s*:|\bnavigate\(|\.push\(|createFileRoute\()\s*['"`](/[^'"`]*)['"`]""")
+ROUTE_SHAPE_RE = re.compile(r"^/?(?:[a-z][A-Za-z0-9_\-]*|:\w+\??|\{\w+\}|\[\w+\]|\$\w+)"
+                            r"(?:/(?:[A-Za-z0-9_\-]+|:\w+\??|\{\w+\}|\[\w+\]|\$\w+))*/?$")
+ASSET_RE = re.compile(r"\.(?:js|css|png|svg|jpe?g|ico|woff2?)$", re.I)
+
 
 def extract_endpoints(text: str) -> set[str]:
     found: set[str] = set()
@@ -25,6 +30,19 @@ def extract_endpoints(text: str) -> set[str]:
         if u.startswith(("/", "http")) or u.startswith("api"):
             found.add(u if u.startswith("/") else "/" + u.lstrip("/"))
     return {f for f in found if len(f) > 1 and not f.startswith("//")}
+
+
+def extract_routes(text: str) -> set[str]:
+    """Client-router paths (route tables and programmatic navigation). These are
+    PAGES to visit in a browser, not API endpoints."""
+    out: set[str] = set()
+    for rx in (ROUTE_RE, NAV_RE):
+        for m in rx.finditer(text):
+            r = m.group(1)
+            # reject SVG path data, MIME types, regexes... anything not path-shaped
+            if ROUTE_SHAPE_RE.match(r) and not ASSET_RE.search(r):
+                out.add("/" + r.lstrip("/"))
+    return out
 
 
 def extract_script_srcs(html: str, base: str) -> set[str]:

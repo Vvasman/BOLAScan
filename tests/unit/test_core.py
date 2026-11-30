@@ -24,6 +24,17 @@ def test_classify():
     assert classify("hello") is None
 
 
+def test_classify_rejects_dates_as_ids():
+    # date/timestamp fragments satisfy the slug shape but must NOT be treated as
+    # object identifiers — otherwise a response timestamp gets harvested as an
+    # ownership value and substring-matches a victim's unrelated data (false pos).
+    for d in ("2026-11", "2026-11-30", "2026-11-30T12:00:00", "2026-11-30T12:00:00Z",
+              "2026-11-30T12:00:00.123+02:00"):
+        assert classify(d) is None, d
+    # a genuine slug id (letters + digits, not a date) still classifies
+    assert classify("order-9f3a2b") == "slug"
+
+
 def test_extract_nested_body_ids():
     tmpl, params = extract_params(
         "POST", "http://x/api/g?tenant=t1",

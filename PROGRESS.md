@@ -2,6 +2,31 @@
 
 > A fresh session should read this file first, then `docs/auth-research.md`.
 
+## Hardening pass 2 (2026-11-30, branch `hardening`)
+- **Short-lived bearer + rotating refresh cookie:** `config.TokenRefresh`,
+  `BearerProvider.refresh()`, one identity set per run (`pipeline.run_full`). A refused
+  refresh token is never re-presented; failures log their reason. Verified against a
+  local rotating server; mid-scan renewal NOT yet seen to succeed live.
+  Rotations persist in `<config>.session.json` (`auth/session_state.py`); a 401 on an
+  in-date token no longer spends a rotation; once renewal is refused, jobs needing that
+  session stop, are logged as skipped, and `run` exits 2. The scanner needs its own
+  login: another client on the same session will trip reuse-detection.
+- **SessionGuard:** proactive deduped renew (only if `can_refresh`, rate-limited on
+  failure), cooldown after a failed revive, 429 on a health probe = alive.
+  Open: outcome `ok` means "not 429/5xx/lost", so it includes 401/403; don't read it as
+  proof of a live session. `test_scan_survives_rate_limiting` needs 4 consecutive 429s
+  for one request to record `rate_limited`, so it is likely timing-dependent.
+- **Scoring:** `identity_swap` never auto-confirms; per-caller bodies are rejected.
+  Trade-off: a truly missing function-level check is now needs_validation, not confirmed.
+- **Templating:** date/ISO-timestamp fragments are not object ids.
+- **Progress** on stderr (`bacscan/log.py`), ~20 updates in the test phase.
+- **Crawler rewrite** (`discovery/browser_crawler.py`): client-router/hash/pushState
+  routes, row/tab/menu/dialog interaction, scroll + search, per-template and time budgets
+  (truncation reported), GraphQL-query/declared-read POSTs, UI on a separate origin
+  (`crawl_urls`), out-of-scope API origins reported. Safety: third-party writes blocked,
+  redirects re-gated per hop, service workers and WebSockets contained, rate-limited.
+  Open: shadow DOM, canvas UIs, drag and drop, browser-based login.
+
 ## Hardening pass (2026-11-28, branch `hardening`)
 An independent critique (plan: `~/.claude/plans/i-need-you-to-starry-meerkat-of-*.md`) found the
 core design sound but the surrounding code unsafe/blind/FP-prone and the validation overstated.

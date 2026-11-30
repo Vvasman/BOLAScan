@@ -146,27 +146,40 @@ def _score_vertical(sig: Signals) -> tuple[str, float, str, str]:
             return "rejected", 0.12, sig.cwe, \
                 "variant returns the same data the attacker already gets legitimately"
 
-    # identity_swap: lower-priv attacker reaches an endpoint it shouldn't.
+    # identity_swap: lower-priv attacker replays its OWN legitimate request (no
+    # injected id, no bypass). A 2xx means the lower-privilege role is already
+    # permitted to call this endpoint — which, from response content alone, is
+    # indistinguishable between a missing function-level authz check and an
+    # AUTHORIZED shared resource (a shared listing, catalogue or
+    # report). A real vertical escalation instead presents as a DENIED base that
+    # bypass_path / jwt_tamper circumvent (handled above, with a self-denied
+    # baseline as evidence); when the base is NOT denied there is no such
+    # evidence. A "victim-specific marker" here is typically just the higher-
+    # privilege role's own identifier appearing in a shared listing, which every
+    # caller of that listing sees — so it is not proof of a crossed boundary.
+    # Therefore identity_swap never auto-confirms; it raises a policy question for
+    # the verifier (is the lower-privilege role authorized for this endpoint?).
     if sig.variant == "identity_swap":
         victim_ok = sig.victim_status and 200 <= sig.victim_status < 300
         anon_denied = _denied(sig.anon_status)
-        # A victim-specific marker proves the attacker got the VICTIM's data (e.g.
-        # an unprotected listing leaking another user's email), not just a
-        # coincidentally-identical per-caller default (two empty wallets, both 0).
-        if sig.markers_unique and has_data:
-            return "confirmed", 0.85, "CWE-862", \
-                f"lower-privilege identity reached data containing victim-specific " \
-                f"marker(s) {sig.markers_unique[:3]} on an endpoint it should not access"
-        # identical to the victim but no marker: could be shared privileged data OR
-        # a per-caller endpoint returning the same default — let the verifier decide.
-        if victim_ok and sig.sim_victim >= 0.98 and anon_denied and has_data:
-            return "needs_validation", 0.5, "CWE-862", \
-                "attacker received content identical to a higher-privilege victim " \
-                "(sim=1.00) but with no victim-specific marker — confirm it is shared " \
-                "privileged data, not a per-caller endpoint returning the same default"
-        if victim_ok and 0.5 <= sig.sim_victim < 0.98:
+        if has_data and anon_denied and (sig.markers_unique or
+                                         (victim_ok and sig.sim_victim >= 0.98)):
+            note = (f"; the response also carries the higher-privilege role's "
+                    f"identifier(s) {sig.markers_unique[:3]}, as any caller of a "
+                    f"shared listing would" if sig.markers_unique else "")
+            return "needs_validation", 0.55, "CWE-862", \
+                "a lower-privilege identity reached this authenticated endpoint and " \
+                "received content a higher-privilege role also gets" + note + \
+                " — confirm the lower-privilege role is NOT authorized for this " \
+                "endpoint (an authorized shared directory/report is indistinguishable " \
+                "by content)"
+        if victim_ok and sig.sim_victim < 0.98:
+            # attacker and the higher-priv victim got DIFFERENT bodies for the same
+            # request: a per-caller endpoint returning each caller's own data (the
+            # attacker saw its own, not the victim's), not cross-boundary access.
             return "rejected", 0.12, sig.cwe, \
-                "same structure but per-caller data (self endpoint), not cross-boundary access"
+                "per-caller data: attacker's response differs from the victim's for " \
+                "the same request (each caller sees their own), not cross-boundary access"
 
     if has_data and _denied(sig.anon_status):
         return "needs_validation", 0.45, sig.cwe, \

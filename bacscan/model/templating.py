@@ -19,6 +19,11 @@ HASH_RE = re.compile(r"^[0-9a-fA-F]{32,64}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # a slug that is probably an id, not a word: has a digit or is long/hex-ish
 SLUGID_RE = re.compile(r"^(?=.*\d)[A-Za-z0-9_-]{6,}$")
+# date / datetime fragments (YYYY-MM, YYYY-MM-DD, ISO timestamps). These satisfy
+# the slug shape (digits + length) but are NOT object identifiers — treating a
+# response timestamp like "2026-11" as an id lets it be harvested as an ownership
+# value and then substring-match a victim's unrelated data, a false positive.
+DATEISH_RE = re.compile(r"^\d{4}-\d{2}(-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?)?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$")
 
 
 _SELF_WORDS = {"me", "self", "whoami", "current", "profile"}
@@ -47,6 +52,8 @@ def classify(value: str) -> Optional[str]:
         return "email"
     if HASH_RE.match(v):
         return "hash"
+    if DATEISH_RE.match(v):
+        return None            # a date/timestamp is not an object identifier
     if SLUGID_RE.match(v):
         return "slug"
     return None

@@ -15,7 +15,9 @@ def build_provider(role: Role, target: str) -> AuthProvider:
         return AnonProvider()
     t = a.type
     if t == "bearer":
-        return BearerProvider(a.token or "", a.header, a.prefix)
+        refresh = a.refresh.model_dump() if getattr(a, "refresh", None) else None
+        return BearerProvider(a.token or "", a.header, a.prefix,
+                              refresh=refresh, target=target)
     if t == "cookie":
         csrf = a.csrf
         csrf_arg = csrf if csrf not in (False, None) else None

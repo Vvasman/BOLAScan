@@ -7,6 +7,7 @@ An anonymous identity (no auth) is modelled as a role with no `auth` block.
 """
 from __future__ import annotations
 
+import os
 from typing import Any, Literal, Optional, Union
 
 import yaml
@@ -17,12 +18,35 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 # Auth blocks — one per supported method. `type` is the discriminator.
 # Each maps to a provider in bacscan.auth. See docs/auth-research.md.
 # --------------------------------------------------------------------------- #
+class TokenRefresh(BaseModel):
+    """Renew a short-lived bearer access token via a refresh endpoint.
+
+    Common in SPA+API deployments: a short-lived access token (sent as a bearer
+    header) is renewed by calling a refresh endpoint that authenticates via an
+    (often httpOnly) refresh cookie and returns a fresh access token in its JSON
+    body. If the server rotates the refresh cookie on each use (single-use
+    refresh tokens), the new value is read from the response's Set-Cookie and
+    carried into the next refresh, so a long scan keeps renewing. Without this, a
+    token that expires mid-scan turns every later request into a 401 and silently
+    voids findings — the worst failure mode for an access-control scanner.
+    """
+    url: str                                # refresh endpoint (absolute or path)
+    method: str = "POST"
+    cookies: dict[str, str] = Field(default_factory=dict)  # initial refresh cookie(s)
+    body: dict[str, Any] = Field(default_factory=dict)     # optional JSON body
+    token_json_path: Optional[str] = None   # dotted path to the new token in the body
+    # where rotated tokens are kept between commands; load_config defaults this to
+    # "<config>.session.json"
+    state_file: Optional[str] = None
+
+
 class BearerAuth(BaseModel):
     type: Literal["bearer"] = "bearer"
     token: Optional[str] = None            # static token (JWT or opaque)
     header: str = "Authorization"          # header name to carry it
     prefix: str = "Bearer "                # value prefix ("" for raw)
     # if token is dynamic, a login_flow can populate it instead
+    refresh: Optional[TokenRefresh] = None  # renew the token mid-scan (cookie/body)
 
 
 class CookieAuth(BaseModel):
@@ -151,8 +175,14 @@ class MutationConfig(BaseModel):
 
 
 class DiscoveryConfig(BaseModel):
-    crawl_depth: int = 3
     use_browser: bool = True               # Playwright crawl
+    crawl_depth: int = 3                   # page budget = crawl_depth * 8 unless set below
+    crawl_max_pages: Optional[int] = None  # per role
+    crawl_max_seconds: float = 180.0       # per role
+    crawl_clicks_per_page: int = 20
+    # where the browser starts, if the web UI is on a different origin than the API
+    # `target` (that origin must also be listed in scope.origins)
+    crawl_urls: list[str] = Field(default_factory=list)
     use_katana: bool = False               # shell out to katana if installed
     openapi_paths: list[str] = Field(
         default_factory=lambda: [
@@ -228,4 +258,9 @@ CookieAuth.model_rebuild()
 def load_config(path: str) -> ScanConfig:
     with open(path, "r") as fh:
         raw = yaml.safe_load(fh)
-    return ScanConfig.model_validate(raw)
+    cfg = ScanConfig.model_validate(raw)
+    for role in cfg.roles:
+        refresh = getattr(role.auth, "refresh", None)
+        if isinstance(refresh, TokenRefresh) and refresh.state_file is None:
+            refresh.state_file = os.path.abspath(path) + ".session.json"
+    return cfg

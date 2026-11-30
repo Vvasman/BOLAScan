@@ -109,15 +109,19 @@ def _random_control_value(vtype: Optional[str]) -> str:
     return "bacscan-nonexistent-" + uuidlib.uuid4().hex[:8]
 
 
-def run_test(cfg: ScanConfig) -> int:
-    return asyncio.run(_run_test_async(cfg))
+def run_test(cfg: ScanConfig, idents: Optional[dict] = None) -> int:
+    return asyncio.run(_run_test_async(cfg, idents))
 
 
-async def _run_test_async(cfg: ScanConfig) -> int:
+async def _run_test_async(cfg: ScanConfig, idents: Optional[dict] = None) -> int:
     store = Store.latest(target=cfg.target)
     scope = Scope(cfg)
     limiter = RateLimiter(cfg.rate.rps, cfg.rate.concurrency)
-    idents = {r.name: build_identity(r, cfg.target, cfg.rate.timeout) for r in cfg.roles}
+    # idents may be shared across phases so a single-use rotating refresh token is
+    # consumed once in-process; when borrowed, the caller owns closing them.
+    borrowed = idents is not None
+    if idents is None:
+        idents = {r.name: build_identity(r, cfg.target, cfg.rate.timeout) for r in cfg.roles}
     for ident in idents.values():
         await ident.ensure_ready()
 
@@ -210,14 +214,54 @@ async def _run_test_async(cfg: ScanConfig) -> int:
             if verdict == "confirmed":
                 confirmed_fps.add(fp)
 
-    async def guarded(coro):
+    done_jobs = 0
+
+    skipped_jobs = 0
+
+    def session_gone(*names: str) -> list[str]:
+        """Roles among `names` whose session can't be recovered. Verdicts from a dead
+        session are noise, so work involving them stops instead of looking clean."""
+        gone = [n for n in names if guard.is_lost(idents[n])]
+        if gone:
+            store.set_meta("degraded", "1")
+            store.set_meta("session_lost", ",".join(sorted(gone)))
+        return gone
+
+    async def guarded(ep, a, vrole):
+        nonlocal done_jobs, skipped_jobs
+        res = None
         async with sem:
-            return await coro
+            gone = session_gone(a.name, vrole.name)
+            if gone:
+                if not skipped_jobs:
+                    log(f"test: ⚠ STOPPING jobs for {', '.join(gone)}: session lost and "
+                        f"refresh refused")
+                skipped_jobs += 1
+                cov.append((ep.signature(), a.name, vrole.name, "*", "skipped",
+                            f"session lost: {', '.join(gone)}"))
+            else:
+                res = await process_pair(ep, a, vrole)
+        done_jobs += 1
+        if done_jobs % max(1, total // 20) == 0 or done_jobs == total:
+            report_progress()
+        return res
+
+    def report_progress():
+        cand = store.db.execute(
+            "SELECT COUNT(*) c FROM findings WHERE verdict!='rejected'").fetchone()["c"]
+        lost = store.db.execute(
+            "SELECT COALESCE(SUM(n),0) c FROM outcomes WHERE outcome='auth_lost'").fetchone()["c"]
+        log(f"test: {done_jobs}/{total} pair-jobs · {cand} candidate finding(s)"
+            + (f" · ⚠ {lost} sends lost to dead sessions" if lost else ""))
 
     try:
+        from ..log import log
         pairs = cfg.attack_pairs()
-        tasks = [guarded(process_pair(ep, a, vrole))
+        tasks = [guarded(ep, a, vrole)
                  for ep in endpoints for a, vrole in pairs]
+        total = len(tasks)
+        log(f"test: {len(endpoints)} endpoints × {len(pairs)} attack-pairs "
+            f"= {total} pair-jobs")
         for i in range(0, len(tasks), 200):   # bound outstanding tasks
             await asyncio.gather(*tasks[i:i + 200])
 
@@ -225,6 +269,11 @@ async def _run_test_async(cfg: ScanConfig) -> int:
         for ep, v, attacker, victim, attacker_role, victim_role, fp in deferred_mut:
             if fp in confirmed_fps:
                 store.add_affected_pair(fp, attacker_role.name, victim_role.name)
+                continue
+            gone = session_gone(attacker_role.name, victim_role.name)
+            if gone:
+                cov.append((ep.signature(), attacker_role.name, victim_role.name,
+                            v.label, "skipped", f"session lost: {', '.join(gone)}"))
                 continue
             victim_principal = _principal_of(store, victim_role.name)
             attacker_principal = _principal_of(store, attacker_role.name)
@@ -242,7 +291,10 @@ async def _run_test_async(cfg: ScanConfig) -> int:
         for row in cov:
             store.log_coverage(*row)
         store.commit()
-        await asyncio.gather(*(i.aclose() for i in idents.values()))
+        if not borrowed:
+            await asyncio.gather(*(i.aclose() for i in idents.values()))
+    if skipped_jobs:
+        log(f"test: ⚠ {skipped_jobs}/{total} pair-jobs NOT tested (session lost)")
     store.set_meta("test_done", "1")
     cands = store.db.execute(
         "SELECT COUNT(*) c FROM findings WHERE verdict != 'rejected'").fetchone()["c"]

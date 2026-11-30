@@ -25,12 +25,21 @@ from typing import Any, Optional
 
 from ..auth import jwt_tools
 from ..auth.base import Identity, Request, Response
+from ..log import log
 from ..scope import RateLimiter, Scope
 
 HEALTH_TTL_S = 5.0          # trust a passing health probe for this long
 PERIODIC_EVERY = 150        # proactive health check every N requests per identity
 MAX_429_RETRIES = 3
 MAX_BACKOFF_S = 30.0
+# After a failed renewal/revive, pause this identity instead of re-attempting a
+# refresh on every subsequent 401. A refresh endpoint is commonly rate-limited
+# and may ROTATE the refresh token, so a storm of reactive refresh
+# attempts both exhausts the limit and risks reuse-detection revoking the session.
+# The cooldown roughly matches a per-minute refresh window so the next attempt
+# lands after it resets.
+DEAD_COOLDOWN_S = 60.0
+RENEW_RETRY_S = 15.0        # min gap between failed proactive renewals
 
 
 def current_token(ident: Identity) -> Optional[str]:
@@ -52,6 +61,8 @@ class SessionGuard:
         self._health_ok_at: dict[str, float] = {}
         self._count: dict[str, int] = {}
         self.dead: set[str] = set()             # identities we could not revive
+        self._dead_until: dict[str, float] = {}  # role -> monotonic ts to pause until
+        self._renew_after: dict[str, float] = {}  # role -> earliest next proactive renew
         self._locks: dict[str, asyncio.Lock] = {}
 
     # -- accounting ---------------------------------------------------------- #
@@ -77,10 +88,56 @@ class SessionGuard:
             r = await self._raw(ident, Request("GET", url))
         except Exception:
             return False
+        if r.status == 429:
+            return True        # throttled, not dead — a 429 is never an auth failure
         ok = 200 <= r.status < 300
         if ok:
             self._health_ok_at[ident.name] = now
         return ok
+
+    async def _apply_refreshed(self, ident: Identity) -> None:
+        ident._ready = False
+        await ident.ensure_ready()
+        if self.store is not None:
+            tok = current_token(ident)
+            if tok:
+                self.store.set_meta(f"token:{ident.name}", tok)
+        self._dead_until.pop(ident.name, None)
+        self.dead.discard(ident.name)
+        self._outcome(ident.name, "refreshed")
+
+    async def renew(self, ident: Identity) -> bool:
+        """PROACTIVELY replace a token that is about to expire, before it starts
+        401ing. Serialised + deduped per identity so N concurrent in-flight
+        requests trigger exactly ONE refresh in the expiry window — this is what
+        prevents a reactive 401 storm against a rate-limited refresh endpoint.
+        Unlike revive() it does not health-probe first (the point is to replace a
+        token we already know is expiring)."""
+        lock = self._locks.setdefault(ident.name, asyncio.Lock())
+        async with lock:
+            if not self._expiring(ident):
+                return True        # already renewed by whoever held the lock first
+            if time.monotonic() < self._renew_after.get(ident.name, 0):
+                return False       # just failed: one attempt per window, not per send
+            try:
+                if await ident.provider.refresh(ident.client):
+                    await self._apply_refreshed(ident)
+                    return True
+            except Exception:
+                pass
+            # Proactive renewal failed, but the current token is still valid (we only
+            # renew WITHIN the pre-expiry window). Do NOT pause here — leave it to the
+            # reactive 401 path to detect real death and apply the cooldown. Pausing
+            # on a still-working token would skip live requests (e.g. under throttling,
+            # where a 429 on the refresh endpoint is transient, not auth death).
+            self._renew_after[ident.name] = time.monotonic() + RENEW_RETRY_S
+            self._log_failure(ident, "renew")
+            return False
+
+    @staticmethod
+    def _log_failure(ident: Identity, what: str) -> None:
+        why = getattr(ident.provider, "refresh_error", None)
+        log(f"session[{ident.name}]: {what} failed" + (f" ({why})" if why else ""))
 
     async def revive(self, ident: Identity) -> bool:
         """Refresh a dead session. Serialised per identity so a burst of 401s
@@ -88,25 +145,30 @@ class SessionGuard:
         lock = self._locks.setdefault(ident.name, asyncio.Lock())
         async with lock:
             if await self.healthy(ident, force=True):
+                self._dead_until.pop(ident.name, None)
                 return True       # someone else already revived it
             try:
                 if await ident.provider.refresh(ident.client):
-                    ident._ready = False
-                    await ident.ensure_ready()
-                    if self.store is not None:
-                        tok = current_token(ident)
-                        if tok:
-                            self.store.set_meta(f"token:{ident.name}", tok)
+                    await self._apply_refreshed(ident)
                     if await self.healthy(ident, force=True) is not False:
-                        self._outcome(ident.name, "refreshed")
                         return True
             except Exception:
                 pass
             self.dead.add(ident.name)
+            # pause this identity so we don't re-attempt a (likely rate-limited)
+            # refresh on every subsequent request; the next try lands after the window
+            self._dead_until[ident.name] = time.monotonic() + DEAD_COOLDOWN_S
+            self._log_failure(ident, "revive")
             self._outcome(ident.name, "auth_lost")
             if self.store is not None:
                 self.store.set_meta("degraded", "1")
             return False
+
+    def is_lost(self, ident: Identity) -> bool:
+        """The session is over for good: its renewal credential was refused and the
+        access token is dead or about to be. Nothing it sends can mean anything."""
+        return bool(getattr(ident.provider, "refresh_refused", False)) and (
+            ident.name in self.dead or self._expiring(ident))
 
     def _expiring(self, ident: Identity) -> bool:
         tok = current_token(ident)
@@ -121,6 +183,17 @@ class SessionGuard:
         if not ok:
             self._outcome(ident.name, "out_of_scope")
             return None
+
+        # paused after a failed refresh: skip until the cooldown elapses instead of
+        # firing a request we know will 401 and re-trigger a refresh storm
+        if not ident.is_anonymous:
+            until = self._dead_until.get(ident.name)
+            if until is not None:
+                if time.monotonic() < until:
+                    self._outcome(ident.name, "auth_lost")
+                    return None
+                self._dead_until.pop(ident.name, None)  # cooldown over: allow a retry
+
         req = Request(method, url)
         if isinstance(body, (dict, list)):
             req.json = body
@@ -130,8 +203,9 @@ class SessionGuard:
         n = self._count[ident.name] = self._count.get(ident.name, 0) + 1
         tampering = transform is not None
         if not ident.is_anonymous and not tampering:
-            if self._expiring(ident) or (n % PERIODIC_EVERY == 0
-                                         and await self.healthy(ident, force=True) is False):
+            if self._expiring(ident) and ident.provider.can_refresh:
+                await self.renew(ident)            # proactive: one refresh per window
+            elif n % PERIODIC_EVERY == 0 and await self.healthy(ident, force=True) is False:
                 await self.revive(ident)
 
         resp: Optional[Response] = None

@@ -201,6 +201,41 @@ def _hz(**kw):
     return Signals(**base)
 
 
+def _vert(**kw):
+    base = dict(variant="identity_swap", boundary="vertical", cwe="CWE-862",
+                attacker_status=200, victim_status=200, anon_status=401,
+                control_status=None, sim_victim=1.0, sim_anon=0.0, sim_control=0.0,
+                markers_found=[], markers_unique=[], attacker_denied_body=False,
+                attacker_len=500)
+    base.update(kw)
+    return Signals(**base)
+
+
+def test_identity_swap_shared_listing_is_needs_validation_not_confirmed():
+    # Real-world FP: a lower-privilege role lists an AUTHORIZED shared resource
+    # (any shared listing). The response is byte-identical to the higher-
+    # privilege role (sim=1.0) and the only "victim marker" is that role's own id,
+    # which any caller of a shared listing sees. This must NOT auto-confirm — it is
+    # a policy question (is the lower-priv role authorized?) -> needs_validation.
+    v, sc, cwe, _ = score(_vert(markers_unique=["admin-uuid-in-the-list"]))
+    assert v == "needs_validation"      # was falsely "confirmed 0.85" on master
+    # even without a marker, identical-to-victim data behind auth stays needs_validation
+    assert score(_vert())[0] == "needs_validation"
+
+
+def test_real_vertical_escalation_still_confirms():
+    # A genuine escalation carries evidence identity_swap can't: the attacker's own
+    # legitimate path is DENIED, but the bypass/tamper variant returns privileged
+    # data. The identity_swap downgrade must not weaken these.
+    for variant in ("bypass_path", "jwt_tamper", "bypass_header"):
+        s = Signals(variant=variant, boundary="vertical", cwe="CWE-862",
+                    attacker_status=200, victim_status=None, anon_status=401,
+                    control_status=None, sim_victim=0.0, sim_anon=0.0, sim_control=0.0,
+                    markers_found=[], markers_unique=[], attacker_denied_body=False,
+                    attacker_len=200, self_status=403, self_denied=True, self_sim=0.1)
+        assert score(s)[0] == "confirmed", variant
+
+
 def test_markerless_confirm_requires_context_match():
     # victim owns this object type (doc_uuid from /documents into /documents/{}) -> confirmed
     assert score(_hz(ctx_match=True))[0] == "confirmed"

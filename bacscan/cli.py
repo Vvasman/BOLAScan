@@ -194,20 +194,21 @@ def run(config: str = typer.Option(..., "-c", "--config"),
         allow_mutations: bool = typer.Option(False, "--allow-mutations")):
     """Full pipeline: auth-check → discover → harvest → test → report."""
     cfg = load_config(config)
-    checks = asyncio.run(run_auth_check(cfg))
-    ok, problems = analyse(checks)
-    if not ok:
+    if allow_mutations:
+        cfg.mutations.enabled = True
+    from .pipeline import run_full
+    checks, problems = asyncio.run(run_full(cfg))
+    if problems:
         for p in problems:
             console.print(f"[red]✗[/red] {p}")
         raise typer.Exit(code=1)
-    if allow_mutations:
-        cfg.mutations.enabled = True
-    from .pipeline import run_discover, run_harvest, run_test
-    asyncio.run(run_discover(cfg))
-    run_harvest(cfg)
-    run_test(cfg)
     from .report.render import render_report
     console.print(render_report(fmt="md", min_score=0.3, target=cfg.target))
+    from .store import Store
+    lost = Store.latest(target=cfg.target).get_meta("session_lost")
+    if lost:
+        console.print(f"[red]✗[/red] session lost mid-scan ({lost}): results are incomplete")
+        raise typer.Exit(code=2)
 
 
 if __name__ == "__main__":

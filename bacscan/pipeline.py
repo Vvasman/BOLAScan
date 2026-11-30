@@ -183,11 +183,16 @@ async def _gather_surface(cfg: ScanConfig, probe_ident: Identity, scope: Scope,
     return surface
 
 
-async def run_discover(cfg: ScanConfig) -> str:
+async def run_discover(cfg: ScanConfig, idents: Optional[dict] = None) -> str:
+    from .log import log
     store = Store.new_run(target=cfg.target)
     scope = Scope(cfg)
     limiter = RateLimiter(cfg.rate.rps, cfg.rate.concurrency)
-    idents = {r.name: build_identity(r, cfg.target, cfg.rate.timeout) for r in cfg.roles}
+    # idents may be shared across phases so a single-use rotating refresh token is
+    # consumed once in-process; when borrowed, the caller owns closing them.
+    borrowed = idents is not None
+    if idents is None:
+        idents = {r.name: build_identity(r, cfg.target, cfg.rate.timeout) for r in cfg.roles}
     for r in cfg.roles:
         store.upsert_role(r.name, r.level, r.tenant,
                           r.auth.type if r.auth else "anon")
@@ -219,10 +224,23 @@ async def run_discover(cfg: ScanConfig) -> str:
                 headers, cookies = _auth_material(ident)
                 # the crawler never fires writes (even with --allow-mutations):
                 # state changes only ever go through the canary engine.
+                stats: dict[str, Any] = {}
+                d = cfg.discovery
                 captured = await browser_crawler.crawl(
                     cfg.target, headers, cookies, scope.in_origin, scope.allowed,
-                    cfg.discovery.seed_paths, max_pages=cfg.discovery.crawl_depth * 8,
-                    allow_writes=False)
+                    d.seed_paths, max_pages=d.crawl_max_pages or d.crawl_depth * 8,
+                    allow_writes=False, start_urls=d.crawl_urls,
+                    max_seconds=d.crawl_max_seconds,
+                    clicks_per_page=d.crawl_clicks_per_page, limiter=limiter,
+                    is_read=_crawl_read_filter(cfg), fulfill=_canned_refresh(cfg, ident),
+                    stats=stats)
+                store.set_meta(f"crawl:{role.name}", json.dumps(stats))
+                log(f"crawl[{role.name}]: {stats['pages']} pages, {stats['clicks']} clicks, "
+                    f"{len(captured)} requests"
+                    + (f" · ⚠ {stats['truncated']}" if stats["truncated"] else ""))
+                if stats["skipped_origins"]:
+                    log(f"crawl[{role.name}]: app also calls origins outside scope "
+                        f"(not tested): {', '.join(sorted(stats['skipped_origins']))}")
                 for c in captured:
                     ok, _ = scope.allowed(c["method"], c["url"])
                     if not ok:
@@ -267,11 +285,45 @@ async def run_discover(cfg: ScanConfig) -> str:
                     _register_endpoint(store, "GET", s["concrete"], s.get("body"),
                                        role.name, s["source"], res["body"])
     finally:
-        await asyncio.gather(*(i.aclose() for i in idents.values()))
+        if not borrowed:
+            await asyncio.gather(*(i.aclose() for i in idents.values()))
+    nep = store.db.execute("SELECT COUNT(*) c FROM endpoints").fetchone()["c"]
+    nreq = store.db.execute("SELECT COUNT(*) c FROM requests").fetchone()["c"]
+    log(f"discover: {nep} endpoints mapped from {nreq} requests")
     store.set_meta("discover_done", "1")
     return str(store.path)
 
 
+
+def _crawl_read_filter(cfg: ScanConfig):
+    """Which non-GET browser requests are reads: GraphQL queries, and POSTs the
+    user explicitly declared read-only. No name-based guessing here."""
+    import fnmatch
+    from .discovery.browser_crawler import is_graphql_query
+
+    def is_read(method: str, url: str, body: Optional[str]) -> bool:
+        if method != "POST":
+            return False
+        path = urlparse(url).path
+        if path in cfg.discovery.graphql_paths and is_graphql_query(body):
+            return True
+        sig = f"{method} {path}".lower()
+        return any(fnmatch.fnmatch(sig, p.lower()) for p in cfg.discovery.read_only_posts)
+    return is_read
+
+
+def _canned_refresh(cfg: ScanConfig, ident: Identity) -> dict[str, Any]:
+    """Answer the page's own token-refresh call locally with the current token. The
+    page boots logged in, and the single-use refresh token is not spent behind
+    the provider's back."""
+    p = ident.provider
+    rc = getattr(p, "refresh_cfg", None)
+    if not rc or not rc.get("token_json_path"):
+        return {}
+    body: Any = p.token
+    for key in reversed(rc["token_json_path"].split(".")):
+        body = {key: body}
+    return {urljoin(cfg.target.rstrip("/") + "/", rc["url"]): body}
 
 
 def _auth_material(ident: Identity) -> tuple[dict[str, str], list[dict[str, Any]]]:
@@ -288,4 +340,42 @@ def _auth_material(ident: Identity) -> tuple[dict[str, str], list[dict[str, Any]
 
 # harvest/test are defined in pipeline_harvest / pipeline_test to keep files small
 from .engine.harvest import run_harvest  # noqa: E402,F401
-from .engine.testing import run_test      # noqa: E402,F401
+from .engine.testing import run_test, _run_test_async  # noqa: E402,F401
+
+
+async def run_full(cfg: ScanConfig) -> tuple[list, list[str]]:
+    """Run the whole pipeline on ONE event loop with ONE set of identities.
+
+    Sharing identities across auth-check -> discover -> test matters when the
+    access token is short-lived and renewed by a single-use (rotated) refresh
+    token: rebuilding identities per phase would replay the original refresh
+    token after it was already rotated, which a server with reuse-detection
+    treats as theft and revokes every session. One in-process identity holds the
+    current (rotated) token, so each refresh token is spent exactly once.
+
+    Returns (auth_checks, problems). If problems is non-empty, later phases are
+    skipped and the caller should surface the auth failure.
+    """
+    from .authcheck import analyse, run_auth_check
+    from .log import log
+    idents = {r.name: build_identity(r, cfg.target, cfg.rate.timeout) for r in cfg.roles}
+    try:
+        log(f"auth-check: verifying {len(cfg.roles)} identities against {cfg.target}")
+        checks = await run_auth_check(cfg, idents)
+        ok, problems = analyse(checks)
+        if not ok:
+            log("auth-check: FAILED — stopping")
+            return checks, problems
+        log("auth-check: ok")
+        log("discover: mapping API surface…")
+        await run_discover(cfg, idents)
+        log("harvest: building value graph…")
+        n = run_harvest(cfg)
+        log(f"harvest: {n} owned values")
+        log("test: replaying cross-identity requests…")
+        await _run_test_async(cfg, idents)
+        log("test: done")
+        return checks, []
+    finally:
+        await asyncio.gather(*(i.aclose() for i in idents.values()),
+                             return_exceptions=True)

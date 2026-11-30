@@ -7,3 +7,5 @@ findings/
 .pytest_cache/
 
 bacscan.egg-info/
+# live rotated credentials written beside scan configs
+*.session.json

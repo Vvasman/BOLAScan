@@ -10,12 +10,15 @@ per method. Every provider subclasses AuthProvider and is responsible for:
 """
 from __future__ import annotations
 
+import asyncio
 import importlib
+import time
 from typing import Any, Optional
 
 import httpx
 
-from . import jwt_tools
+from ..log import log
+from . import jwt_tools, session_state
 from .base import AuthProvider, Request, Response, cookie_domain
 
 
@@ -31,12 +34,30 @@ class BearerProvider(AuthProvider):
     there are no claims, so identity resolution falls back to a whoami probe.
     """
 
-    def __init__(self, token: str, header: str = "Authorization", prefix: str = "Bearer "):
+    def __init__(self, token: str, header: str = "Authorization", prefix: str = "Bearer ",
+                 refresh: Optional[dict] = None, target: Optional[str] = None):
         self.token = token
         self.header = header
         self.prefix = prefix
         self.auth_header_names = {header}
         self.claims = jwt_tools.decode_claims(token) if token else None
+        # optional refresh endpoint (short-lived access token + refresh cookie)
+        self.refresh_cfg = refresh or None
+        self.target = target
+        init_cookies = (refresh or {}).get("cookies") or {}
+        # we support a single rotating refresh cookie; track its live value so a
+        # single-use (rotated) refresh token is never replayed and revoked.
+        self._rt_name: Optional[str] = next(iter(init_cookies), None)
+        self._rt_val: Optional[str] = init_cookies.get(self._rt_name) if self._rt_name else None
+        self.can_refresh = bool(self.refresh_cfg)
+        self.refresh_error: Optional[str] = None   # why the last refresh failed
+        self._lock = asyncio.Lock()
+        self._refreshed_at = 0.0
+        self._state_file = (refresh or {}).get("state_file")
+        self._state_key = session_state.key_for((refresh or {}).get("url") or "",
+                                                self._rt_val or "")
+        if self._rt_val:
+            self._adopt_saved()
 
     def apply(self, req: Request) -> Request:
         req.headers[self.header] = f"{self.prefix}{self.token}"
@@ -50,6 +71,99 @@ class BearerProvider(AuthProvider):
     def is_expired(self, resp: Response) -> bool:
         # opaque + JWT both surface 401 on expiry
         return resp.status == 401
+
+    async def refresh(self, client: httpx.AsyncClient) -> bool:
+        """Renew the access token via the configured refresh endpoint.
+
+        Uses an isolated client carrying only the current refresh cookie, so the
+        identity's own jar is never polluted and the (possibly rotated) refresh
+        token is fully under our control — critical when the server enforces
+        single-use refresh tokens with reuse-detection. `client` is accepted for
+        the AuthProvider contract but intentionally not used for this reason.
+        """
+        cfg = self.refresh_cfg
+        if not cfg or not cfg.get("url"):
+            return False
+        before = self.token
+        async with self._lock:
+            if self.token != before:
+                return True       # a concurrent caller has just renewed it
+            return await self._refresh_locked(cfg)
+
+    def worth_refreshing(self) -> bool:
+        """Don't spend a rotation on a 401 for a token that is still in date."""
+        exp = (self.claims or {}).get("exp")
+        if isinstance(exp, (int, float)):
+            return exp - time.time() < 30
+        return time.monotonic() - self._refreshed_at > 60 or not self._refreshed_at
+
+    def _adopt_saved(self) -> None:
+        saved = session_state.load(self._state_file, self._state_key)
+        if saved.get("cookie") and saved["cookie"] != self._rt_val:
+            self._rt_val = saved["cookie"]
+            if saved.get("token"):
+                self.token = saved["token"]
+                self.claims = jwt_tools.decode_claims(self.token)
+        if saved.get("refused"):
+            self.refresh_refused = True
+            self.refresh_error = ("this refresh token was already refused in an earlier "
+                                  "run; sign in again and update the config")
+
+    def _save_state(self) -> None:
+        if not self._rt_name:
+            return
+        try:
+            session_state.save(self._state_file, self._state_key,
+                               {"cookie": self._rt_val, "token": self.token,
+                                "refused": self.refresh_refused})
+        except OSError as e:
+            log(f"could not save rotated session ({type(e).__name__}): re-running this "
+                f"config would replay a spent refresh token")
+
+    async def _refresh_locked(self, cfg: dict) -> bool:
+        if self._rt_name:
+            self._adopt_saved()   # another command may have rotated it meanwhile
+        if self.refresh_refused:
+            return False      # re-presenting a refused token can trip reuse-detection
+        url = cfg["url"]
+        if url.startswith("/") and self.target:
+            url = self.target.rstrip("/") + url
+        cookies = {self._rt_name: self._rt_val} if (self._rt_name and self._rt_val) else {}
+        try:
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=False,
+                                         verify=False, http2=True, cookies=cookies) as c:
+                r = await c.request(cfg.get("method", "POST"), url,
+                                    json=(cfg.get("body") or None))
+            if r.status_code >= 300:
+                self.refresh_error = f"refresh endpoint returned HTTP {r.status_code}"
+                if r.status_code in (400, 401, 403):
+                    self.refresh_refused = True
+                    self.refresh_error += ("; refresh token refused, will not retry it. Is "
+                                           "another client (e.g. a browser tab) using "
+                                           "this session?")
+                    self._save_state()
+                return False
+            # capture a rotated refresh cookie for the next renewal
+            if self._rt_name:
+                new_rt = r.cookies.get(self._rt_name)
+                if new_rt:
+                    self._rt_val = new_rt
+                    self._save_state()     # before anything else can fail
+            path = cfg.get("token_json_path")
+            if path:
+                newtok = _dig(r.json(), path)
+                if not newtok:
+                    self.refresh_error = f"no token at '{path}' in refresh response"
+                    return False
+                self.token = newtok
+                self.claims = jwt_tools.decode_claims(newtok)
+            self.refresh_error = None
+            self._refreshed_at = time.monotonic()
+            self._save_state()
+            return True
+        except Exception as e:
+            self.refresh_error = f"{type(e).__name__} calling refresh endpoint"
+            return False
 
 
 class CookieProvider(AuthProvider):
@@ -187,6 +301,7 @@ class OAuth2Provider(AuthProvider):
         self._token: Optional[str] = None
         self._refresh_token: Optional[str] = cfg.get("refresh_token")
         self.claims: Optional[dict] = None
+        self.can_refresh = True
 
     async def ensure(self, client: httpx.AsyncClient) -> None:
         if self._token is None:
@@ -252,6 +367,7 @@ class LoginFlowProvider(AuthProvider):
         self.auth_header_names = {self.header}
         self._token: Optional[str] = None
         self.claims: Optional[dict] = None
+        self.can_refresh = True
 
     async def ensure(self, client: httpx.AsyncClient) -> None:
         if self._token is None and self.cfg.get("kind") in ("json", "form"):

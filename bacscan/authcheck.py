@@ -39,6 +39,11 @@ def _token_of(ident) -> Optional[str]:
     return None
 
 
+def _can_refresh(ident) -> bool:
+    """True if this identity's provider has a working renewal path configured."""
+    return bool(getattr(ident.provider, "refresh_cfg", None))
+
+
 def _jwt_live(token: str) -> tuple[bool, str]:
     import time
     claims = jwt_tools.decode_claims(token) or {}
@@ -94,8 +99,12 @@ async def _resolve_principal(ident: Identity, target: str) -> tuple[Optional[str
     return None, status
 
 
-async def run_auth_check(cfg: ScanConfig) -> list[RoleCheck]:
-    idents = {r.name: build_identity(r, cfg.target, cfg.rate.timeout) for r in cfg.roles}
+async def run_auth_check(cfg: ScanConfig, idents: Optional[dict] = None) -> list[RoleCheck]:
+    # idents may be shared across phases (so a single-use rotating refresh token is
+    # consumed once in-process); when borrowed, the caller owns closing them.
+    borrowed = idents is not None
+    if idents is None:
+        idents = {r.name: build_identity(r, cfg.target, cfg.rate.timeout) for r in cfg.roles}
     checks: list[RoleCheck] = []
     try:
         for role in cfg.roles:
@@ -121,12 +130,28 @@ async def run_auth_check(cfg: ScanConfig) -> list[RoleCheck]:
                     rc.logged_in = True
                 elif token and jwt_tools.looks_like_jwt(token):
                     # A JWT decodes fine even when expired/revoked (the B2 trap).
-                    # Require the token to be unexpired; if a whoami exists it has
-                    # already been tried above.
                     live, why = _jwt_live(token)
-                    rc.logged_in = live
                     rc.principal = rc.principal or principal
-                    if not live:
+                    if live:
+                        rc.logged_in = True
+                    elif _can_refresh(ident):
+                        # Expired access token, but a refresh endpoint is configured:
+                        # a live probe auto-refreshes (Identity.send retries on 401),
+                        # so prove liveness with a real request instead of rejecting
+                        # a session that is actually renewable.
+                        probe = ident.whoami if (ident.whoami and ident.whoami.startswith("http")) \
+                            else (cfg.target.rstrip("/") + ident.whoami) if ident.whoami \
+                            else cfg.target
+                        try:
+                            resp = await ident.send(Request("GET", probe))
+                            rc.live_status = resp.status
+                            rc.logged_in = resp.status < 400 and not _looks_anon(resp)
+                        except Exception as e:
+                            rc.error = rc.error or str(e)
+                        if not rc.logged_in:
+                            rc.error = rc.error or f"JWT expired and refresh failed: {why}"
+                    else:
+                        rc.logged_in = False
                         rc.error = rc.error or f"JWT not usable: {why}"
                 else:
                     # opaque token / cookie: a live probe is the only signal
@@ -141,7 +166,8 @@ async def run_auth_check(cfg: ScanConfig) -> list[RoleCheck]:
                 rc.error = str(e)
             checks.append(rc)
     finally:
-        await asyncio.gather(*(i.aclose() for i in idents.values()))
+        if not borrowed:
+            await asyncio.gather(*(i.aclose() for i in idents.values()))
     return checks
 
 

@@ -85,6 +85,18 @@ class AuthProvider:
     """
 
     auth_header_names: set[str] = set()
+    # True if this provider can mint a fresh credential mid-scan (refresh endpoint,
+    # oauth refresh, or re-login). Gates proactive renewal so a static credential
+    # with no renewal path is never paused for a refresh it cannot perform.
+    can_refresh: bool = False
+
+    # True once the server has definitively refused our renewal credential
+    refresh_refused: bool = False
+
+    def worth_refreshing(self) -> bool:
+        """After a 401: could renewing plausibly help? Providers whose renewal
+        credential is single-use override this, since a 401 is often just a deny."""
+        return True
 
     async def ensure(self, client: httpx.AsyncClient) -> None:
         """Acquire auth if not yet present (login flows / oauth). Idempotent."""
@@ -167,7 +179,8 @@ class Identity:
         await self.ensure_ready()
         prepared = self.prepare(req)
         resp = await self._raw_send(prepared)
-        if allow_relogin and self.provider.is_expired(resp) and not self.is_anonymous:
+        if allow_relogin and self.provider.is_expired(resp) \
+                and not self.is_anonymous and self.provider.worth_refreshing():
             if await self.provider.refresh(self.client):
                 self._ready = False
                 await self.ensure_ready()

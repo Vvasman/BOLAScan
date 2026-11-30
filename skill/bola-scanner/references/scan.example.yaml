@@ -16,7 +16,23 @@ roles:
   - name: admin
     level: 100
     tenant: t1
-    auth: { type: bearer, token: "eyJhbGci..." }
+    auth:
+      type: bearer
+      token: "eyJhbGci..."
+      # OPTIONAL: renew a short-lived access token mid-scan via a refresh endpoint.
+      # Common SPA+API pattern: a 15-min bearer renewed by POSTing a refresh cookie.
+      # Without this a token that expires mid-scan turns later requests into 401s
+      # and silently voids findings. Single-use/rotating refresh tokens are handled
+      # (the rotated cookie is read from the response and reused; the original is
+      # never replayed, which would trip reuse-detection and revoke the session).
+      # Rotated tokens are saved to <this file>.session.json so later commands don't
+      # replay a spent one. Give the scanner its OWN login: a browser tab left open on
+      # the same session refreshes by itself, and the server may then revoke both.
+      refresh:
+        url: /api/auth/refresh          # abs url or path (resolved against target)
+        method: POST
+        token_json_path: accessToken    # dotted path to the new token in the body
+        cookies: { refreshToken: "<refresh-cookie-value>" }
     whoami: /api/me            # needed for opaque tokens (no claims to read)
 
   # 2) scripted login (preferred when tokens expire — the engine re-authenticates
@@ -46,6 +62,10 @@ roles:
 
 discovery:
   use_browser: true            # Playwright crawl (runtime XHR + bodies); never fires writes
+  # crawl_urls: [https://app.example.com]   # UI origin, if separate from the API target
+  #                                           (also add it to scope.origins)
+  crawl_max_pages: 40          # per role
+  crawl_max_seconds: 180       # per role
   openapi_paths: [/openapi.json, /swagger.json, /api-docs]
   # import pre-mapped surface (ReconSpider/katana/gau/waybackurls/Burp/ZAP):
   import_files: []             # e.g. [recon/katana.jsonl, recon/urls.txt]
